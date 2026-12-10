@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
 
 const POOL_CAP: usize = 3;
-const CONN_TTL_SECS: u64 = 45;
+const CONN_TTL_SECS: u64 = 10;
 
 struct PrePool {
     queue: Mutex<VecDeque<(RawWs, Instant)>>,
