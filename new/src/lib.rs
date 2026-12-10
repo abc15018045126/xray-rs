@@ -391,13 +391,15 @@ async fn handle_socks5(mut conn: TcpStream) {
     let port = u16::from_be_bytes(port_buf);
 
     if is_direct_host(&host) {
+        let t_dial = Instant::now();
         match dial_direct_host(&host, port).await {
             Ok(direct) => {
+                let dial_ms = t_dial.elapsed().as_secs_f64() * 1000.0;
                 if conn.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.is_err() {
                     return;
                 }
                 log_line(format!("[SOCKS5-DIRECT] -> {host}:{port}"));
-                bridge(conn, direct, &format!("SOCKS5-DIRECT {host}:{port}")).await;
+                bridge(conn, direct, &format!("SOCKS5-DIRECT {host}:{port}"), dial_ms).await;
             }
             Err(e) => {
                 log_line(format!("[SOCKS5-DIRECT] {host}:{port} failed: {e}"));
@@ -407,6 +409,7 @@ async fn handle_socks5(mut conn: TcpStream) {
         return;
     }
 
+    let t_dial = Instant::now();
     let remote = match dial_vless(&host, port).await {
         Ok(r) => r,
         Err(e) => {
@@ -415,11 +418,12 @@ async fn handle_socks5(mut conn: TcpStream) {
             return;
         }
     };
+    let dial_ms = t_dial.elapsed().as_secs_f64() * 1000.0;
     if conn.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.is_err() {
         return;
     }
     log_line(format!("[SOCKS5] connected -> {host}:{port}"));
-    bridge(conn, remote, &format!("SOCKS5 {host}:{port}")).await;
+    bridge(conn, remote, &format!("SOCKS5 {host}:{port}"), dial_ms).await;
 }
 
 async fn handle_socks5_udp_associate(mut conn: TcpStream, atyp: u8) {
@@ -531,6 +535,7 @@ async fn handle_http(mut conn: TcpStream, first_byte: u8) {
             return;
         };
         if is_direct_host(&host) {
+            let t_dial = Instant::now();
             let mut direct = match dial_direct_host(&host, port).await {
                 Ok(d) => d,
                 Err(e) => {
@@ -539,6 +544,7 @@ async fn handle_http(mut conn: TcpStream, first_byte: u8) {
                     return;
                 }
             };
+            let dial_ms = t_dial.elapsed().as_secs_f64() * 1000.0;
             if conn.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.is_err() {
                 return;
             }
@@ -546,9 +552,10 @@ async fn handle_http(mut conn: TcpStream, first_byte: u8) {
                 return;
             }
             log_line(format!("[HTTP-DIRECT] CONNECT -> {host}:{port}"));
-            bridge(conn, direct, &format!("HTTP-DIRECT {host}:{port}")).await;
+            bridge(conn, direct, &format!("HTTP-DIRECT {host}:{port}"), dial_ms).await;
             return;
         }
+        let t_dial = Instant::now();
         let mut remote = match dial_vless(&host, port).await {
             Ok(r) => r,
             Err(e) => {
@@ -557,6 +564,7 @@ async fn handle_http(mut conn: TcpStream, first_byte: u8) {
                 return;
             }
         };
+        let dial_ms = t_dial.elapsed().as_secs_f64() * 1000.0;
         if conn.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.is_err() {
             return;
         }
@@ -564,7 +572,7 @@ async fn handle_http(mut conn: TcpStream, first_byte: u8) {
             return;
         }
         log_line(format!("[HTTP] CONNECT -> {host}:{port}"));
-        bridge(conn, remote, &format!("HTTP {host}:{port}")).await;
+        bridge(conn, remote, &format!("HTTP {host}:{port}"), dial_ms).await;
     } else {
         let host_hdr = header_str.lines().skip(1).find_map(|l| {
             let (k, v) = l.split_once(':')?;
@@ -574,6 +582,7 @@ async fn handle_http(mut conn: TcpStream, first_byte: u8) {
         let Some((host, port)) = split_host_port(host_val, 80) else {
             return;
         };
+        let t_dial = Instant::now();
         let mut remote = match dial_vless(&host, port).await {
             Ok(r) => r,
             Err(e) => {
@@ -581,10 +590,11 @@ async fn handle_http(mut conn: TcpStream, first_byte: u8) {
                 return;
             }
         };
+        let dial_ms = t_dial.elapsed().as_secs_f64() * 1000.0;
         if remote.write_all(&buf).await.is_err() {
             return;
         }
-        bridge(conn, remote, &format!("HTTP {host}:{port}")).await;
+        bridge(conn, remote, &format!("HTTP {host}:{port}"), dial_ms).await;
     }
 }
 
@@ -604,8 +614,12 @@ where
     }
     if is_direct_ip(dest_addr.ip()) {
         log_line(format!("[TUN-DIRECT] -> {dest_addr}"));
+        let t_dial = Instant::now();
         match dial_direct_addr(dest_addr).await {
-            Ok(direct) => bridge(conn, direct, &format!("TUN-DIRECT {dest_addr}")).await,
+            Ok(direct) => {
+                let dial_ms = t_dial.elapsed().as_secs_f64() * 1000.0;
+                bridge(conn, direct, &format!("TUN-DIRECT {dest_addr}"), dial_ms).await;
+            }
             Err(e) => log_line(format!("[TUN-DIRECT] {dest_addr} failed: {e}")),
         }
         return;
@@ -622,12 +636,14 @@ where
         && is_direct_host(sni)
     {
         log_line(format!("[TUN-DIRECT] -> {sni}:{} ({dest_addr})", dest_addr.port()));
+        let t_dial = Instant::now();
         match dial_direct_addr(dest_addr).await {
             Ok(mut direct) => {
+                let dial_ms = t_dial.elapsed().as_secs_f64() * 1000.0;
                 if !initial.is_empty() && direct.write_all(&initial).await.is_err() {
                     return;
                 }
-                bridge(conn, direct, &format!("TUN-DIRECT {sni}:{}", dest_addr.port())).await;
+                bridge(conn, direct, &format!("TUN-DIRECT {sni}:{}", dest_addr.port()), dial_ms).await;
             }
             Err(e) => log_line(format!("[TUN-DIRECT] {sni} ({dest_addr}) failed: {e}")),
         }
@@ -637,6 +653,7 @@ where
     let host = sniffed.unwrap_or_else(|| dest_addr.ip().to_string());
     let port = dest_addr.port();
     log_line(format!("[TUN-PROXY] -> {host}:{port}"));
+    let t_dial = Instant::now();
     let mut remote = match dial_vless(&host, port).await {
         Ok(r) => r,
         Err(e) => {
@@ -644,10 +661,11 @@ where
             return;
         }
     };
+    let dial_ms = t_dial.elapsed().as_secs_f64() * 1000.0;
     if !initial.is_empty() && remote.write_all(&initial).await.is_err() {
         return;
     }
-    bridge(conn, remote, &format!("TUN-PROXY {host}:{port}")).await;
+    bridge(conn, remote, &format!("TUN-PROXY {host}:{port}"), dial_ms).await;
 }
 
 fn sniff_tls_sni(data: &[u8]) -> Option<String> {
@@ -834,7 +852,7 @@ fn is_direct_ip(ip: IpAddr) -> bool {
 }
 
 #[cfg(not(debug_assertions))]
-async fn bridge<L, R>(mut local: L, mut remote: R, label: &str)
+async fn bridge<L, R>(mut local: L, mut remote: R, label: &str, _connect_ms: f64)
 where
     L: AsyncRead + AsyncWrite + Unpin,
     R: AsyncRead + AsyncWrite + Unpin,
@@ -850,7 +868,7 @@ where
 }
 
 #[cfg(debug_assertions)]
-async fn bridge<L, R>(local: L, remote: R, label: &str)
+async fn bridge<L, R>(local: L, remote: R, label: &str, connect_ms: f64)
 where
     L: AsyncRead + AsyncWrite + Unpin,
     R: AsyncRead + AsyncWrite + Unpin,
@@ -870,16 +888,17 @@ where
 
     let (mut lr, mut lw) = tokio::io::split(local);
     let (mut rr, mut rw) = tokio::io::split(remote);
+    let up_bytes = AtomicU64::new(0);
+    let down_bytes = AtomicU64::new(0);
 
     let up_fut = async {
         let mut buf = vec![0u8; 32 * 1024];
-        let mut total = 0u64;
         let mut started = false;
         loop {
             let n = lr.read(&mut buf).await?;
             if n == 0 {
                 if !started {
-                    debug_panel::metrics().record_connect_start(host, outbound, is_direct, false, 0.0, None);
+                    debug_panel::metrics().record_connect_start(host, outbound, is_direct, false, connect_ms, None);
                 }
                 let _ = rw.shutdown().await;
                 break;
@@ -887,7 +906,7 @@ where
             if !started {
                 started = true;
                 let feat = debug_panel::inspect_initial_payload(&buf[..n]);
-                debug_panel::metrics().record_connect_start(host, outbound, is_direct, false, 0.0, Some(feat));
+                debug_panel::metrics().record_connect_start(host, outbound, is_direct, false, connect_ms, Some(feat));
             }
             if let Some(id) = cid {
                 debug_panel::capture().record_chunk(
@@ -902,14 +921,13 @@ where
                 );
             }
             rw.write_all(&buf[..n]).await?;
-            total += n as u64;
+            up_bytes.fetch_add(n as u64, Ordering::Relaxed);
         }
-        io::Result::Ok(total)
+        io::Result::Ok(())
     };
 
     let down_fut = async {
         let mut buf = vec![0u8; 32 * 1024];
-        let mut total = 0u64;
         let mut first_down = true;
         loop {
             let n = rr.read(&mut buf).await?;
@@ -934,23 +952,22 @@ where
                 );
             }
             lw.write_all(&buf[..n]).await?;
-            total += n as u64;
+            down_bytes.fetch_add(n as u64, Ordering::Relaxed);
         }
-        io::Result::Ok(total)
+        io::Result::Ok(())
     };
 
     let (up_res, down_res) = tokio::join!(up_fut, down_fut);
+    let up = up_bytes.load(Ordering::Relaxed);
+    let down = down_bytes.load(Ordering::Relaxed);
+    TRAFFIC_UP.fetch_add(up, Ordering::Relaxed);
+    TRAFFIC_DOWN.fetch_add(down, Ordering::Relaxed);
     let flow = cid.and_then(|id| debug_panel::capture().flow_snapshot(id));
     let dur_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    debug_panel::metrics().record_connect_end(host, is_direct, up, down, dur_ms, flow);
     match (up_res, down_res) {
-        (Ok(up), Ok(down)) => {
-            debug_panel::metrics().record_connect_end(host, is_direct, up, down, dur_ms, flow);
-            log_line(format!("[{label}] closed up={up}B down={down}B"));
-        }
-        (Err(e), _) | (_, Err(e)) => {
-            debug_panel::metrics().record_connect_end(host, is_direct, 0, 0, dur_ms, flow);
-            log_line(format!("[{label}] bridge err: {e}"));
-        }
+        (Ok(()), Ok(())) => log_line(format!("[{label}] closed up={up}B down={down}B")),
+        (Err(e), _) | (_, Err(e)) => log_line(format!("[{label}] bridge err: {e} (up={up}B down={down}B)")),
     }
 }
 
@@ -1019,6 +1036,55 @@ pub async fn dial_vless_with_config(cfg: &config::AppConfig, host: &str, port: u
     Ok(wrap_vless(ws, &cfg.uuid, host, port))
 }
 
+async fn connect_tcp_endpoint(ip: IpAddr, port: u16) -> io::Result<TcpStream> {
+    let endpoint = SocketAddr::new(ip, port);
+    let domain = if endpoint.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::STREAM, None)?;
+    tun_windows::bind_physical_interface(&sock, domain)?;
+    let _ = sock.set_nodelay(true);
+    sock.set_nonblocking(true)?;
+    let async_sock = TcpSocket::from_std_stream(sock.into());
+    let tcp = tokio::time::timeout(Duration::from_secs(5), async_sock.connect(endpoint))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP connect timeout"))??;
+    let _ = tcp.set_nodelay(true);
+    Ok(tcp)
+}
+
+async fn connect_happy_eyeballs(ips: &[IpAddr], port: u16) -> io::Result<TcpStream> {
+    let Some(&first) = ips.first() else {
+        return Err(io::Error::other("no server IP"));
+    };
+    if ips.len() == 1 {
+        return connect_tcp_endpoint(first, port).await;
+    }
+    let second = ips[1];
+    let mut f1 = Box::pin(connect_tcp_endpoint(first, port));
+    tokio::select! {
+        res = &mut f1 => match res {
+            Ok(tcp) => Ok(tcp),
+            Err(_) => connect_tcp_endpoint(second, port).await,
+        },
+        _ = tokio::time::sleep(Duration::from_millis(300)) => {
+            let mut f2 = Box::pin(connect_tcp_endpoint(second, port));
+            tokio::select! {
+                res = &mut f1 => match res {
+                    Ok(tcp) => Ok(tcp),
+                    Err(_) => f2.await,
+                },
+                res = &mut f2 => match res {
+                    Ok(tcp) => Ok(tcp),
+                    Err(_) => f1.await,
+                },
+            }
+        }
+    }
+}
+
 async fn dial_raw_websocket_with(
     cfg: &config::AppConfig,
     ips: &[IpAddr],
@@ -1027,52 +1093,19 @@ async fn dial_raw_websocket_with(
 ) -> io::Result<RawWs> {
     #[cfg(debug_assertions)]
     let t_tcp0 = Instant::now();
-    let mut last_err = io::Error::other("no server IP");
-    let mut connected = None;
-    for &ip in ips {
-        let endpoint = SocketAddr::new(ip, cfg.server_port);
-        let domain = if endpoint.is_ipv4() {
-            socket2::Domain::IPV4
-        } else {
-            socket2::Domain::IPV6
-        };
-        let sock = match socket2::Socket::new(domain, socket2::Type::STREAM, None) {
-            Ok(s) => s,
-            Err(e) => {
-                last_err = e;
-                continue;
-            }
-        };
-        if let Err(e) = tun_windows::bind_physical_interface(&sock, domain) {
-            last_err = e;
-            continue;
+    let tcp = match connect_happy_eyeballs(ips, cfg.server_port).await {
+        Ok(t) => t,
+        Err(e) => {
+            #[cfg(debug_assertions)]
+            debug_panel::metrics().record_upstream_dial(
+                t_tcp0.elapsed().as_secs_f64() * 1000.0,
+                0.0,
+                0.0,
+                e.kind() == io::ErrorKind::TimedOut,
+                false,
+            );
+            return Err(e);
         }
-        let _ = sock.set_nodelay(true);
-        if let Err(e) = sock.set_nonblocking(true) {
-            last_err = e;
-            continue;
-        }
-        let async_sock = TcpSocket::from_std_stream(sock.into());
-        match tokio::time::timeout(Duration::from_secs(5), async_sock.connect(endpoint)).await {
-            Ok(Ok(tcp)) => {
-                let _ = tcp.set_nodelay(true);
-                connected = Some(tcp);
-                break;
-            }
-            Ok(Err(e)) => last_err = e,
-            Err(_) => last_err = io::Error::new(io::ErrorKind::TimedOut, "TCP connect timeout"),
-        }
-    }
-    let Some(tcp) = connected else {
-        #[cfg(debug_assertions)]
-        debug_panel::metrics().record_upstream_dial(
-            t_tcp0.elapsed().as_secs_f64() * 1000.0,
-            0.0,
-            0.0,
-            last_err.kind() == io::ErrorKind::TimedOut,
-            false,
-        );
-        return Err(last_err);
     };
     #[cfg(debug_assertions)]
     let (tcp_ms, t_tls0) = (t_tcp0.elapsed().as_secs_f64() * 1000.0, Instant::now());
