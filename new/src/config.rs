@@ -22,6 +22,36 @@ pub struct FragmentConfig {
     pub delay_max_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteAction {
+    Proxy,
+    Direct,
+    Block,
+}
+
+#[derive(Debug, Clone)]
+pub enum DomainMatcher {
+    Geosite(String),
+    Domain(String),
+    Full(String),
+    Substr(String),
+    Regexp(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum IpMatcher {
+    Geoip { tag: String, negate: bool },
+    Cidr(ipnet::IpNet),
+}
+
+#[derive(Debug, Clone)]
+pub struct RouteRule {
+    pub domains: Vec<DomainMatcher>,
+    pub ips: Vec<IpMatcher>,
+    pub ports: Vec<(u16, u16)>,
+    pub action: RouteAction,
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub source: String,
@@ -53,6 +83,7 @@ pub struct AppConfig {
     pub remote_doh_host: String,
     pub remote_doh_path: String,
     pub bootstrap_dns: Option<IpAddr>,
+    pub routing_rules: Vec<RouteRule>,
 }
 
 static CONFIG: RwLock<Option<Arc<AppConfig>>> = RwLock::new(None);
@@ -362,6 +393,7 @@ pub fn parse_json_str(raw: &str, source: &str, config_dir: Option<PathBuf>) -> R
     let (ws_path, ws_ed) = parse_ws_ed(&norm_path);
 
     let dns_cfg = parse_dns_config(parsed.dns.as_ref());
+    let routing_rules = parse_routing_rules(parsed.routing.as_ref());
 
     Ok(AppConfig {
         source: source.to_string(),
@@ -393,6 +425,7 @@ pub fn parse_json_str(raw: &str, source: &str, config_dir: Option<PathBuf>) -> R
         remote_doh_host: dns_cfg.remote_host,
         remote_doh_path: dns_cfg.remote_path,
         bootstrap_dns: dns_cfg.bootstrap_dns,
+        routing_rules,
     })
 }
 
@@ -638,9 +671,196 @@ fn parse_uuid(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+fn parse_routing_rules(routing: Option<&serde_json::Value>) -> Vec<RouteRule> {
+    let Some(rules) = routing
+        .and_then(|v| v.get("rules"))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let Some(obj) = rule.as_object() else { continue; };
+        let tag = obj
+            .get("outboundTag")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if tag.is_empty() || tag == "api" || tag == "dns-out" {
+            continue;
+        }
+        if let Some(net) = obj.get("network").and_then(|v| v.as_str()) {
+            let n = net.to_ascii_lowercase();
+            if !n.is_empty() && !n.contains("tcp") {
+                continue;
+            }
+        }
+        if let Some(inbounds) = obj.get("inboundTag").and_then(|v| v.as_array())
+            && !inbounds.is_empty()
+        {
+            let matches_traffic_inbound = inbounds.iter().filter_map(|v| v.as_str()).any(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "tun" | "socks" | "socks-in" | "http" | "http-in" | "mixed"
+                )
+            });
+            if !matches_traffic_inbound {
+                continue;
+            }
+        }
+        if obj
+            .get("protocol")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+        {
+            continue;
+        }
+        if obj
+            .get("source")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+            || obj
+                .get("user")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+            || obj
+                .get("process")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+        {
+            continue;
+        }
+
+        let action = match tag.as_str() {
+            "direct" | "freedom" => RouteAction::Direct,
+            "block" | "blackhole" => RouteAction::Block,
+            _ => RouteAction::Proxy,
+        };
+
+        let mut domains = Vec::new();
+        let raw_domains = obj.get("domain").and_then(|v| v.as_array());
+        if let Some(arr) = raw_domains {
+            for item in arr.iter().filter_map(|v| v.as_str()) {
+                if let Some(m) = parse_domain_matcher(item) {
+                    domains.push(m);
+                }
+            }
+            if !arr.is_empty() && domains.is_empty() {
+                continue;
+            }
+        }
+
+        let mut ips = Vec::new();
+        let raw_ips = obj.get("ip").and_then(|v| v.as_array());
+        if let Some(arr) = raw_ips {
+            for item in arr.iter().filter_map(|v| v.as_str()) {
+                if let Some(m) = parse_ip_matcher(item) {
+                    ips.push(m);
+                }
+            }
+            if !arr.is_empty() && ips.is_empty() {
+                continue;
+            }
+        }
+
+        let ports = parse_port_ranges(obj.get("port"));
+        out.push(RouteRule {
+            domains,
+            ips,
+            ports,
+            action,
+        });
+    }
+    out
+}
+
+fn parse_domain_matcher(raw: &str) -> Option<DomainMatcher> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("geosite:") {
+        let tag = rest.split('@').next().unwrap_or("").trim().to_ascii_lowercase();
+        return (!tag.is_empty()).then_some(DomainMatcher::Geosite(tag));
+    }
+    if let Some(rest) = s.strip_prefix("domain:") {
+        let d = rest.trim().trim_end_matches('.').to_ascii_lowercase();
+        return (!d.is_empty()).then_some(DomainMatcher::Domain(d));
+    }
+    if let Some(rest) = s.strip_prefix("full:") {
+        let d = rest.trim().trim_end_matches('.').to_ascii_lowercase();
+        return (!d.is_empty()).then_some(DomainMatcher::Full(d));
+    }
+    if let Some(rest) = s.strip_prefix("regexp:") {
+        return (!rest.is_empty()).then_some(DomainMatcher::Regexp(rest.to_string()));
+    }
+    if let Some(rest) = s.strip_prefix("ext:") {
+        let tag = rest.rsplit(':').next().unwrap_or("").split('@').next().unwrap_or("").trim().to_ascii_lowercase();
+        return (!tag.is_empty()).then_some(DomainMatcher::Geosite(tag));
+    }
+    Some(DomainMatcher::Substr(s.to_ascii_lowercase()))
+}
+
+fn parse_ip_matcher(raw: &str) -> Option<IpMatcher> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("geoip:") {
+        let (negate, tag) = match rest.strip_prefix('!') {
+            Some(t) => (true, t.trim().to_ascii_lowercase()),
+            None => (false, rest.trim().to_ascii_lowercase()),
+        };
+        return (!tag.is_empty()).then_some(IpMatcher::Geoip { tag, negate });
+    }
+    if let Some(rest) = s.strip_prefix("ext:") {
+        let raw_tag = rest.rsplit(':').next().unwrap_or("").trim();
+        let (negate, tag) = match raw_tag.strip_prefix('!') {
+            Some(t) => (true, t.trim().to_ascii_lowercase()),
+            None => (false, raw_tag.to_ascii_lowercase()),
+        };
+        return (!tag.is_empty()).then_some(IpMatcher::Geoip { tag, negate });
+    }
+    if let Ok(net) = s.parse::<ipnet::IpNet>() {
+        return Some(IpMatcher::Cidr(net));
+    }
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Some(IpMatcher::Cidr(ipnet::IpNet::from(ip)));
+    }
+    None
+}
+
+fn parse_port_ranges(val: Option<&serde_json::Value>) -> Vec<(u16, u16)> {
+    let Some(v) = val else { return Vec::new(); };
+    if let Some(n) = v.as_u64()
+        && let Ok(p) = u16::try_from(n)
+    {
+        return vec![(p, p)];
+    }
+    let Some(s) = v.as_str() else { return Vec::new(); };
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let p = part.trim();
+        if let Some((a, b)) = p.split_once('-')
+            && let (Ok(lo), Ok(hi)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>())
+        {
+            if lo == 0 && hi == 65535 {
+                return Vec::new();
+            }
+            out.push((lo.min(hi), lo.max(hi)));
+        } else if let Ok(port) = p.parse::<u16>() {
+            out.push((port, port));
+        }
+    }
+    out
+}
+
 #[derive(Debug, Deserialize)]
 struct XrayConfig {
     dns: Option<serde_json::Value>,
+    routing: Option<serde_json::Value>,
     inbounds: Option<Vec<InboundConfig>>,
     outbounds: Option<Vec<OutboundConfig>>,
 }

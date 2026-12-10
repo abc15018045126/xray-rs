@@ -426,7 +426,7 @@ fn spawn_stack(
             }
             let ts = now_smol(start);
             iface.poll(ts, &mut device, &mut sockets);
-            sync_tcp_conns(&mut sockets, &mut conns, &mut active_flows, &mut scratch);
+            sync_tcp_conns(&mut sockets, &mut conns, &mut active_flows, &mut scratch, &wake_task);
             iface.poll(ts, &mut device, &mut sockets);
 
             let delay = iface
@@ -612,6 +612,7 @@ fn sync_tcp_conns(
     conns: &mut HashMap<SocketHandle, (Option<(SocketAddr, SocketAddr)>, Arc<Mutex<TcpCtrl>>)>,
     active_flows: &mut std::collections::HashSet<(SocketAddr, SocketAddr)>,
     scratch: &mut [u8],
+    wake: &Arc<Notify>,
 ) {
     let mut remove = Vec::new();
     for (&handle, (_, lock)) in conns.iter() {
@@ -619,10 +620,13 @@ fn sync_tcp_conns(
         let Ok(mut ctrl) = lock.lock() else { continue; };
 
         if ctrl.dropped {
-            if sock.state() != TcpState::Closed {
+            if ctrl.aborted || sock.state() == TcpState::Closed {
+                remove.push(handle);
+            } else {
                 sock.abort();
+                ctrl.aborted = true;
+                wake.notify_one();
             }
-            remove.push(handle);
             continue;
         }
 
@@ -777,6 +781,7 @@ struct TcpCtrl {
     rx_eof: bool,
     tx_closed: bool,
     dropped: bool,
+    aborted: bool,
 }
 
 impl TcpCtrl {
@@ -789,6 +794,7 @@ impl TcpCtrl {
             rx_eof: false,
             tx_closed: false,
             dropped: false,
+            aborted: false,
         }
     }
 }

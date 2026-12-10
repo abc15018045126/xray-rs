@@ -140,24 +140,98 @@ impl Router {
         i.insert("private".into(), private_ip);
     }
 
-    pub fn is_direct_domain(&self, domain: &str) -> bool {
-        let lower = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-        if lower.is_empty() {
-            return false;
+    pub fn decide(&self, domain: Option<&str>, ip: Option<IpAddr>, port: Option<u16>) -> crate::config::RouteAction {
+        use crate::config::{DomainMatcher, IpMatcher, RouteAction};
+
+        let cfg = crate::config::global();
+        let lower_domain = domain
+            .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|d| !d.is_empty());
+
+        if let Some(ref d) = lower_domain
+            && *d == cfg.server_addr.to_ascii_lowercase()
+        {
+            return RouteAction::Direct;
         }
-        if lower == crate::config::global().server_addr.to_ascii_lowercase() {
-            return true;
+        if let Some(ip_addr) = ip
+            && crate::is_server_ip(ip_addr)
+        {
+            return RouteAction::Direct;
         }
-        self.match_geosite("private", &lower) || self.match_geosite("cn", &lower)
+
+        if cfg.routing_rules.is_empty() {
+            if let Some(ref d) = lower_domain {
+                if self.match_geosite("private", d) || self.match_geosite("cn", d) {
+                    return RouteAction::Direct;
+                }
+                return RouteAction::Proxy;
+            }
+            if let Some(ip_addr) = ip
+                && (self.is_private_ip(ip_addr) || self.match_geoip("cn", &ip_addr))
+            {
+                return RouteAction::Direct;
+            }
+            return RouteAction::Proxy;
+        }
+
+        for rule in &cfg.routing_rules {
+            if !rule.ports.is_empty() {
+                let Some(p) = port else { continue; };
+                if !rule.ports.iter().any(|&(lo, hi)| p >= lo && p <= hi) {
+                    continue;
+                }
+            }
+            if !rule.domains.is_empty() {
+                let Some(ref d) = lower_domain else { continue; };
+                let matched = rule.domains.iter().any(|m| match m {
+                    DomainMatcher::Geosite(tag) => self.match_geosite(tag, d),
+                    DomainMatcher::Domain(dom) => d == dom || d.ends_with(&format!(".{dom}")),
+                    DomainMatcher::Full(full) => d == full,
+                    DomainMatcher::Substr(sub) => d.contains(sub.as_str()),
+                    DomainMatcher::Regexp(pat) => Regex::new(pat).map(|re| re.is_match(d)).unwrap_or(false),
+                });
+                if !matched {
+                    continue;
+                }
+            }
+            if !rule.ips.is_empty() {
+                let Some(ip_addr) = ip else { continue; };
+                let matched = rule.ips.iter().any(|m| match m {
+                    IpMatcher::Geoip { tag, negate } => {
+                        let hit = if tag == "private" {
+                            self.is_private_ip(ip_addr)
+                        } else {
+                            self.match_geoip(tag, &ip_addr)
+                        };
+                        if *negate { !hit } else { hit }
+                    }
+                    IpMatcher::Cidr(net) => net.contains(&ip_addr),
+                });
+                if !matched {
+                    continue;
+                }
+            }
+            return rule.action;
+        }
+
+        RouteAction::Proxy
     }
 
-    pub fn is_direct_ip(&self, ip: IpAddr) -> bool {
+    pub fn is_direct_domain(&self, domain: &str) -> bool {
+        self.decide(Some(domain), None, None) == crate::config::RouteAction::Direct
+    }
+
+    pub fn is_private_ip(&self, ip: IpAddr) -> bool {
         match ip {
             IpAddr::V4(v4) if v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_multicast() => return true,
             IpAddr::V6(v6) if v6.is_loopback() || v6.is_multicast() => return true,
             _ => {}
         }
-        self.match_geoip("private", &ip) || self.match_geoip("cn", &ip)
+        self.match_geoip("private", &ip)
+    }
+
+    pub fn is_direct_ip(&self, ip: IpAddr) -> bool {
+        self.decide(None, Some(ip), None) == crate::config::RouteAction::Direct
     }
 
     pub fn is_direct_host(&self, host: &str) -> bool {

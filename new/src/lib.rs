@@ -753,7 +753,7 @@ where
     if is_server_ip(dest_addr.ip()) {
         return;
     }
-    if is_direct_ip(dest_addr.ip()) {
+    if route::global().is_private_ip(dest_addr.ip()) {
         log_line(format!("[TUN-DIRECT] -> {dest_addr}"));
         let t_dial = Instant::now();
         match dial_direct_addr(dest_addr).await {
@@ -772,23 +772,43 @@ where
         Ok(Ok(n)) => peek_buf[..n].to_vec(),
         Err(_) => Vec::new(),
     };
-    let sniffed = sniff_tls_sni(&initial);
-    if let Some(ref sni) = sniffed
-        && is_direct_host(sni)
+    let sniffed = sniff_host(&initial);
+    let mut action = route::global().decide(sniffed.as_deref(), Some(dest_addr.ip()), Some(dest_addr.port()));
+    #[cfg(debug_assertions)]
+    if action == config::RouteAction::Proxy
+        && (sniffed.as_deref().is_some_and(debug_panel::should_bypass_direct)
+            || debug_panel::should_bypass_direct(&dest_addr.ip().to_string()))
     {
-        log_line(format!("[TUN-DIRECT] -> {sni}:{} ({dest_addr})", dest_addr.port()));
-        let t_dial = Instant::now();
-        match dial_direct_addr(dest_addr).await {
-            Ok(mut direct) => {
-                let dial_ms = t_dial.elapsed().as_secs_f64() * 1000.0;
-                if !initial.is_empty() && direct.write_all(&initial).await.is_err() {
-                    return;
-                }
-                bridge(conn, direct, &format!("TUN-DIRECT {sni}:{}", dest_addr.port()), dial_ms).await;
-            }
-            Err(e) => log_line(format!("[TUN-DIRECT] {sni} ({dest_addr}) failed: {e}")),
+        action = config::RouteAction::Direct;
+    }
+    match action {
+        config::RouteAction::Block => {
+            log_line(format!(
+                "[TUN-BLOCK] -> {}",
+                sniffed.as_deref().unwrap_or(&dest_addr.to_string())
+            ));
+            return;
         }
-        return;
+        config::RouteAction::Direct => {
+            let label = sniffed
+                .as_deref()
+                .map(|h| format!("{h}:{}", dest_addr.port()))
+                .unwrap_or_else(|| dest_addr.to_string());
+            log_line(format!("[TUN-DIRECT] -> {label} ({dest_addr})"));
+            let t_dial = Instant::now();
+            match dial_direct_addr(dest_addr).await {
+                Ok(mut direct) => {
+                    let dial_ms = t_dial.elapsed().as_secs_f64() * 1000.0;
+                    if !initial.is_empty() && direct.write_all(&initial).await.is_err() {
+                        return;
+                    }
+                    bridge(conn, direct, &format!("TUN-DIRECT {label}"), dial_ms).await;
+                }
+                Err(e) => log_line(format!("[TUN-DIRECT] {label} ({dest_addr}) failed: {e}")),
+            }
+            return;
+        }
+        config::RouteAction::Proxy => {}
     }
 
     let host = sniffed.unwrap_or_else(|| dest_addr.ip().to_string());
@@ -807,6 +827,44 @@ where
         return;
     }
     bridge(conn, remote, &format!("TUN-PROXY {host}:{port}"), dial_ms).await;
+}
+
+fn sniff_host(data: &[u8]) -> Option<String> {
+    sniff_tls_sni(data).or_else(|| sniff_http_host(data))
+}
+
+fn sniff_http_host(data: &[u8]) -> Option<String> {
+    let head_len = data.len().min(2048);
+    let text = std::str::from_utf8(&data[..head_len]).ok()?;
+    let mut lines = text.split("\r\n");
+    let first = lines.next()?;
+    let method = first.split_whitespace().next()?;
+    if !matches!(
+        method,
+        "GET" | "POST" | "PUT" | "DELETE" | "HEAD" | "OPTIONS" | "PATCH" | "CONNECT"
+    ) {
+        return None;
+    }
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':')
+            && k.eq_ignore_ascii_case("host")
+        {
+            let h = v.trim();
+            let host = if let Some(rest) = h.strip_prefix('[') {
+                rest.split(']').next().unwrap_or("")
+            } else {
+                h.split(':').next().unwrap_or("")
+            };
+            if !host.is_empty() && host.parse::<IpAddr>().is_err() {
+                return Some(host.to_string());
+            }
+            return None;
+        }
+    }
+    None
 }
 
 fn sniff_tls_sni(data: &[u8]) -> Option<String> {
@@ -980,16 +1038,6 @@ fn is_direct_host(host: &str) -> bool {
 #[cfg(not(debug_assertions))]
 fn is_direct_host(host: &str) -> bool {
     route::global().is_direct_host(host)
-}
-
-#[cfg(debug_assertions)]
-fn is_direct_ip(ip: IpAddr) -> bool {
-    route::global().is_direct_ip(ip) || debug_panel::should_bypass_direct(&ip.to_string())
-}
-
-#[cfg(not(debug_assertions))]
-fn is_direct_ip(ip: IpAddr) -> bool {
-    route::global().is_direct_ip(ip)
 }
 
 #[cfg(not(debug_assertions))]
