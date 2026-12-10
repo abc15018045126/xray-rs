@@ -3,9 +3,8 @@ use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, M
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{
-    HardwareAddress, Icmpv4DstUnreachable, Icmpv4Packet, Icmpv4Repr, Icmpv6DstUnreachable,
-    Icmpv6Packet, Icmpv6Repr, IpAddress, IpCidr, IpEndpoint, IpProtocol, Ipv4Address, Ipv4Packet,
-    Ipv4Repr, Ipv6Address, Ipv6Packet, Ipv6Repr, TcpPacket, UdpPacket, UdpRepr,
+    HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr,
+    Ipv6Address, Ipv6Packet, Ipv6Repr, TcpPacket, UdpPacket, UdpRepr,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -504,18 +503,16 @@ fn handle_inbound_ip(
                     device.rx_queue.push_back(pkt);
                 }
                 IpProtocol::Udp => {
-                    if let Ok(udp) = UdpPacket::new_checked(ip.payload()) {
+                    if let Ok(udp) = UdpPacket::new_checked(ip.payload())
+                        && udp.dst_port() == 53
+                    {
                         let src = SocketAddr::new(src_ip, udp.src_port());
                         let dst = SocketAddr::new(dst_ip, udp.dst_port());
-                        if udp.dst_port() == 53 {
-                            let query = udp.payload().to_vec();
-                            let tx = out_tx.clone();
-                            tokio::spawn(async move {
-                                forward_dns_doh(query, src, dst, tx).await;
-                            });
-                        } else if let Some(icmp) = build_icmp_port_unreachable(&pkt) {
-                            let _ = out_tx.send(icmp);
-                        }
+                        let query = udp.payload().to_vec();
+                        let tx = out_tx.clone();
+                        tokio::spawn(async move {
+                            forward_dns_doh(query, src, dst, tx).await;
+                        });
                     }
                 }
                 IpProtocol::Icmp => device.rx_queue.push_back(pkt),
@@ -549,18 +546,16 @@ fn handle_inbound_ip(
                     device.rx_queue.push_back(pkt);
                 }
                 IpProtocol::Udp => {
-                    if let Ok(udp) = UdpPacket::new_checked(ip.payload()) {
-                        if udp.dst_port() == 53 {
-                            let src = SocketAddr::new(src_ip, udp.src_port());
-                            let dst = SocketAddr::new(dst_ip, udp.dst_port());
-                            let query = udp.payload().to_vec();
-                            let tx = out_tx.clone();
-                            tokio::spawn(async move {
-                                forward_dns_doh(query, src, dst, tx).await;
-                            });
-                        } else if let Some(icmp) = build_icmpv6_port_unreachable(&pkt) {
-                            let _ = out_tx.send(icmp);
-                        }
+                    if let Ok(udp) = UdpPacket::new_checked(ip.payload())
+                        && udp.dst_port() == 53
+                    {
+                        let src = SocketAddr::new(src_ip, udp.src_port());
+                        let dst = SocketAddr::new(dst_ip, udp.dst_port());
+                        let query = udp.payload().to_vec();
+                        let tx = out_tx.clone();
+                        tokio::spawn(async move {
+                            forward_dns_doh(query, src, dst, tx).await;
+                        });
                     }
                 }
                 IpProtocol::Icmpv6 => device.rx_queue.push_back(pkt),
@@ -713,61 +708,6 @@ async fn forward_dns_doh(
         Ok(Err(e)) => crate::log_line(format!("[DNS] failed: {e}")),
         Err(_) => crate::log_line("[DNS] timeout (10s)"),
     }
-}
-
-fn build_icmp_port_unreachable(orig_ipv4: &[u8]) -> Option<Vec<u8>> {
-    let orig = Ipv4Packet::new_checked(orig_ipv4).ok()?;
-    let ihl = orig.header_len() as usize;
-    let quote_len = (ihl + 8).min(orig_ipv4.len());
-    let quote = &orig_ipv4[..quote_len];
-
-    let icmp_repr = Icmpv4Repr::DstUnreachable {
-        reason: Icmpv4DstUnreachable::PortUnreachable,
-        header: Ipv4Repr::parse(&orig, &ChecksumCapabilities::ignored()).ok()?,
-        data: &quote[ihl..],
-    };
-    let ip_repr = Ipv4Repr {
-        src_addr: orig.dst_addr(),
-        dst_addr: orig.src_addr(),
-        next_header: IpProtocol::Icmp,
-        payload_len: icmp_repr.buffer_len(),
-        hop_limit: 64,
-    };
-    let csum = ChecksumCapabilities::default();
-    let mut buf = vec![0u8; ip_repr.buffer_len() + ip_repr.payload_len];
-    let mut ip_pkt = Ipv4Packet::new_unchecked(&mut buf);
-    ip_repr.emit(&mut ip_pkt, &csum);
-    let mut icmp_pkt = Icmpv4Packet::new_unchecked(ip_pkt.payload_mut());
-    icmp_repr.emit(&mut icmp_pkt, &csum);
-    Some(buf)
-}
-
-fn build_icmpv6_port_unreachable(orig_ipv6: &[u8]) -> Option<Vec<u8>> {
-    let orig = Ipv6Packet::new_checked(orig_ipv6).ok()?;
-    let hdr_len = orig.header_len();
-    let quote_len = orig_ipv6.len().min(1280 - 40 - 8);
-    if quote_len < hdr_len {
-        return None;
-    }
-    let icmp_repr = Icmpv6Repr::DstUnreachable {
-        reason: Icmpv6DstUnreachable::PortUnreachable,
-        header: Ipv6Repr::parse(&orig).ok()?,
-        data: &orig_ipv6[hdr_len..quote_len],
-    };
-    let ip_repr = Ipv6Repr {
-        src_addr: orig.dst_addr(),
-        dst_addr: orig.src_addr(),
-        next_header: IpProtocol::Icmpv6,
-        payload_len: icmp_repr.buffer_len(),
-        hop_limit: 64,
-    };
-    let csum = ChecksumCapabilities::default();
-    let mut buf = vec![0u8; ip_repr.buffer_len() + ip_repr.payload_len];
-    let mut ip_pkt = Ipv6Packet::new_unchecked(&mut buf);
-    ip_repr.emit(&mut ip_pkt);
-    let mut icmp_pkt = Icmpv6Packet::new_unchecked(ip_pkt.payload_mut());
-    icmp_repr.emit(&ip_repr.src_addr, &ip_repr.dst_addr, &mut icmp_pkt, &csum);
-    Some(buf)
 }
 
 fn build_udp_packet(payload: &[u8], src: SocketAddr, dst: SocketAddr) -> Option<Vec<u8>> {
