@@ -608,6 +608,11 @@ pub struct TotalsSummary {
     pub avg_connect_ms: f64,
     pub total_uplink_bytes: u64,
     pub total_downlink_bytes: u64,
+    pub upstream_dials: u64,
+    pub tcp_retransmits: u64,
+    pub handshake_retransmits: u64,
+    pub retransmit_rate_pct: f64,
+    pub baseline_tcp_ms: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -700,6 +705,11 @@ pub struct DebugMetricsStore {
     page_loads: RwLock<VecDeque<PageLoadInner>>,
     conn_traces: RwLock<VecDeque<ConnectionTrace>>,
     next_trace_id: AtomicU64,
+    upstream_dials: AtomicU64,
+    tcp_retransmits: AtomicU64,
+    handshake_retransmits: AtomicU64,
+    retransmit_dials: AtomicU64,
+    baseline_tcp_ms_x100: AtomicU64,
 }
 
 impl Default for DebugMetricsStore {
@@ -718,6 +728,37 @@ impl DebugMetricsStore {
             page_loads: RwLock::new(VecDeque::with_capacity(MAX_PAGE_LOADS)),
             conn_traces: RwLock::new(VecDeque::with_capacity(MAX_CONN_TRACES)),
             next_trace_id: AtomicU64::new(1),
+            upstream_dials: AtomicU64::new(0),
+            tcp_retransmits: AtomicU64::new(0),
+            handshake_retransmits: AtomicU64::new(0),
+            retransmit_dials: AtomicU64::new(0),
+            baseline_tcp_ms_x100: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    pub fn record_upstream_dial(
+        &self,
+        tcp_ms: f64,
+        tls_ms: f64,
+        ws_ms: f64,
+        tcp_timeout: bool,
+        hs_timeout: bool,
+    ) {
+        self.upstream_dials.fetch_add(1, Ordering::Relaxed);
+        if tcp_ms > 0.0 && !tcp_timeout {
+            let v = (tcp_ms * 100.0).round() as u64;
+            let _ = self.baseline_tcp_ms_x100.fetch_min(v, Ordering::Relaxed);
+        }
+        let tcp_ret = tcp_timeout || tcp_ms >= 950.0;
+        let hs_ret = hs_timeout || tls_ms >= 950.0 || ws_ms >= 950.0;
+        if tcp_ret {
+            self.tcp_retransmits.fetch_add(1, Ordering::Relaxed);
+        }
+        if hs_ret {
+            self.handshake_retransmits.fetch_add(1, Ordering::Relaxed);
+        }
+        if tcp_ret || hs_ret {
+            self.retransmit_dials.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -1084,6 +1125,22 @@ impl DebugMetricsStore {
             0.0
         };
 
+        let upstream_dials = self.upstream_dials.load(Ordering::Relaxed);
+        let tcp_retransmits = self.tcp_retransmits.load(Ordering::Relaxed);
+        let handshake_retransmits = self.handshake_retransmits.load(Ordering::Relaxed);
+        let retransmit_dials = self.retransmit_dials.load(Ordering::Relaxed);
+        let retransmit_rate_pct = if upstream_dials > 0 {
+            round2((retransmit_dials as f64 / upstream_dials as f64) * 100.0)
+        } else {
+            0.0
+        };
+        let min_x100 = self.baseline_tcp_ms_x100.load(Ordering::Relaxed);
+        let baseline_tcp_ms = if min_x100 == u64::MAX {
+            0.0
+        } else {
+            round2(min_x100 as f64 / 100.0)
+        };
+
         TotalsSummary {
             total_sites: sites.len(),
             total_established,
@@ -1096,6 +1153,11 @@ impl DebugMetricsStore {
             avg_connect_ms,
             total_uplink_bytes: total_uplink,
             total_downlink_bytes: total_downlink,
+            upstream_dials,
+            tcp_retransmits,
+            handshake_retransmits,
+            retransmit_rate_pct,
+            baseline_tcp_ms,
         }
     }
 
@@ -1265,6 +1327,11 @@ impl DebugMetricsStore {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.upstream_dials.store(0, Ordering::Relaxed);
+        self.tcp_retransmits.store(0, Ordering::Relaxed);
+        self.handshake_retransmits.store(0, Ordering::Relaxed);
+        self.retransmit_dials.store(0, Ordering::Relaxed);
+        self.baseline_tcp_ms_x100.store(u64::MAX, Ordering::Relaxed);
     }
 
     pub fn start_trace(&self, host: &str, target: &str, inbound: &str) -> u64 {

@@ -1,19 +1,21 @@
 use crate::RawWs;
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
 
-const POOL_CAP: usize = 3;
+const POOL_CAP: usize = 6;
 const CONN_TTL_SECS: u64 = 10;
+const MAX_REFILL_CONCURRENCY: usize = 2;
 
 struct PrePool {
     queue: Mutex<VecDeque<(RawWs, Instant)>>,
     wake: Notify,
     epoch: Instant,
     last_activity_ms: AtomicU64,
+    in_flight: AtomicUsize,
 }
 
 static POOL: OnceLock<Arc<PrePool>> = OnceLock::new();
@@ -42,6 +44,7 @@ pub fn start() {
                 wake: Notify::new(),
                 epoch: Instant::now(),
                 last_activity_ms: AtomicU64::new(0),
+                in_flight: AtomicUsize::new(0),
             })
         })
         .clone();
@@ -80,7 +83,8 @@ pub fn start() {
                 continue;
             }
 
-            if len >= POOL_CAP {
+            let inflight = p.in_flight.load(Ordering::Relaxed);
+            if len + inflight >= POOL_CAP || inflight >= MAX_REFILL_CONCURRENCY {
                 tokio::select! {
                     _ = p.wake.notified() => {}
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {}
@@ -88,21 +92,27 @@ pub fn start() {
                 continue;
             }
 
-            match crate::dial_raw_websocket().await {
-                Ok(ws) => {
-                    let mut q = p.queue.lock().await;
-                    if q.len() < POOL_CAP {
-                        q.push_back((ws, Instant::now()));
-                    } else {
-                        close_ws_gracefully(ws);
+            p.in_flight.fetch_add(1, Ordering::Relaxed);
+            let p_clone = p.clone();
+            tokio::spawn(async move {
+                let res = crate::dial_raw_websocket().await;
+                match res {
+                    Ok(ws) => {
+                        let mut q = p_clone.queue.lock().await;
+                        if q.len() < POOL_CAP {
+                            q.push_back((ws, Instant::now()));
+                        } else {
+                            close_ws_gracefully(ws);
+                        }
                     }
-                    drop(q);
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
                 }
-                Err(_) => {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-            }
+                p_clone.in_flight.fetch_sub(1, Ordering::Relaxed);
+                p_clone.wake.notify_one();
+            });
+            tokio::time::sleep(Duration::from_millis(150)).await;
         }
     });
 }

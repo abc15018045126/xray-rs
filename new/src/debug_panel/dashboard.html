@@ -282,6 +282,11 @@
           <div id="kpiMs" class="kpi-val">0.00 ms</div>
           <div id="kpiMsSub" class="kpi-sub">-</div>
         </div>
+        <div class="card" style="margin-bottom:0;">
+          <div class="kpi-label">上游丢包重传</div>
+          <div id="kpiRetrans" class="kpi-val">0.0%</div>
+          <div id="kpiRetransSub" class="kpi-sub">SYN 0 · 握手 0 / 0 次</div>
+        </div>
       </div>
 
       <div class="split">
@@ -1111,6 +1116,12 @@
       document.getElementById('kpiReuseSub').textContent = `直连 ${t.total_bypassed || 0} · 代理 ${t.total_proxied || 0}`;
       document.getElementById('kpiMs').textContent = (t.avg_connect_ms || 0).toFixed(2) + ' ms';
       document.getElementById('kpiMsSub').textContent = `↑ ${fmtBytes(t.total_uplink_bytes)} · ↓ ${fmtBytes(t.total_downlink_bytes)}`;
+      const rRate = Number(t.retransmit_rate_pct || 0);
+      const rEl = document.getElementById('kpiRetrans');
+      rEl.textContent = rRate.toFixed(1) + '%';
+      rEl.style.color = rRate >= 15 ? '#f87171' : rRate >= 5 ? '#fcd34d' : '#34d399';
+      document.getElementById('kpiRetransSub').textContent =
+        `SYN ${t.tcp_retransmits || 0} · 握手 ${t.handshake_retransmits || 0} / ${t.upstream_dials || 0} 次 · 基准 ${(t.baseline_tcp_ms || 0).toFixed(0)}ms`;
 
       const bBadge = document.getElementById('bypassBadge');
       const bBtn = document.getElementById('btnBypass');

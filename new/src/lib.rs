@@ -1023,6 +1023,8 @@ async fn dial_raw_websocket_with(
     tls_conn: &TlsConnector,
     early_data_b64: Option<&str>,
 ) -> io::Result<RawWs> {
+    #[cfg(debug_assertions)]
+    let t_tcp0 = Instant::now();
     let mut last_err = io::Error::other("no server IP");
     let mut connected = None;
     for &ip in ips {
@@ -1059,13 +1061,37 @@ async fn dial_raw_websocket_with(
             Err(_) => last_err = io::Error::new(io::ErrorKind::TimedOut, "TCP connect timeout"),
         }
     }
-    let tcp = connected.ok_or(last_err)?;
+    let Some(tcp) = connected else {
+        #[cfg(debug_assertions)]
+        debug_panel::metrics().record_upstream_dial(
+            t_tcp0.elapsed().as_secs_f64() * 1000.0,
+            0.0,
+            0.0,
+            last_err.kind() == io::ErrorKind::TimedOut,
+            false,
+        );
+        return Err(last_err);
+    };
+    #[cfg(debug_assertions)]
+    let (tcp_ms, t_tls0) = (t_tcp0.elapsed().as_secs_f64() * 1000.0, Instant::now());
 
     let sni = ServerName::try_from(cfg.sni.clone())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid SNI"))?;
-    let tls = tokio::time::timeout(Duration::from_secs(5), tls_conn.connect(sni, tcp))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timeout"))??;
+    let tls = match tokio::time::timeout(Duration::from_secs(5), tls_conn.connect(sni, tcp)).await {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => {
+            #[cfg(debug_assertions)]
+            debug_panel::metrics().record_upstream_dial(tcp_ms, t_tls0.elapsed().as_secs_f64() * 1000.0, 0.0, false, false);
+            return Err(e);
+        }
+        Err(_) => {
+            #[cfg(debug_assertions)]
+            debug_panel::metrics().record_upstream_dial(tcp_ms, t_tls0.elapsed().as_secs_f64() * 1000.0, 0.0, false, true);
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timeout"));
+        }
+    };
+    #[cfg(debug_assertions)]
+    let (tls_ms, t_ws0) = (t_tls0.elapsed().as_secs_f64() * 1000.0, Instant::now());
 
     if let Some(ed_b64) = early_data_b64 {
         let mut tls = tls;
@@ -1119,6 +1145,8 @@ async fn dial_raw_websocket_with(
             None,
         )
         .await;
+        #[cfg(debug_assertions)]
+        debug_panel::metrics().record_upstream_dial(tcp_ms, tls_ms, t_ws0.elapsed().as_secs_f64() * 1000.0, false, false);
         return Ok(ws);
     }
 
@@ -1138,13 +1166,26 @@ async fn dial_raw_websocket_with(
         }
     }
 
-    let (ws, _) = tokio::time::timeout(
+    let (ws, _) = match tokio::time::timeout(
         Duration::from_secs(5),
         tokio_tungstenite::client_async(req, tls),
     )
     .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WS handshake timeout"))?
-    .map_err(|e| io::Error::other(format!("WS handshake failed: {e}")))?;
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            #[cfg(debug_assertions)]
+            debug_panel::metrics().record_upstream_dial(tcp_ms, tls_ms, t_ws0.elapsed().as_secs_f64() * 1000.0, false, false);
+            return Err(io::Error::other(format!("WS handshake failed: {e}")));
+        }
+        Err(_) => {
+            #[cfg(debug_assertions)]
+            debug_panel::metrics().record_upstream_dial(tcp_ms, tls_ms, t_ws0.elapsed().as_secs_f64() * 1000.0, false, true);
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "WS handshake timeout"));
+        }
+    };
+    #[cfg(debug_assertions)]
+    debug_panel::metrics().record_upstream_dial(tcp_ms, tls_ms, t_ws0.elapsed().as_secs_f64() * 1000.0, false, false);
 
     Ok(ws)
 }
