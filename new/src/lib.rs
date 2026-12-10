@@ -183,6 +183,8 @@ where
 
     let _ = route::global();
     pool::start();
+    #[cfg(debug_assertions)]
+    let _ = debug_panel::start_debug_server();
 
     let tun = tun_stream.map(|s| tun_windows::start_tun_stream(s, cfg.tun_mtu));
 
