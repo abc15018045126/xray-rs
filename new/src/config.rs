@@ -1,0 +1,597 @@
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+const DEFAULT_LISTEN: &str = "127.0.0.1:10808";
+const DEFAULT_SERVER_PORT: u16 = 443;
+const DEFAULT_TUN_NAME: &str = "XrayMin";
+const DEFAULT_TUN_GW_V4: &str = "10.0.0.1/24";
+const DEFAULT_TUN_GW_V6: &str = "fd00::1/64";
+const DEFAULT_TUN_MTU: usize = 1500;
+
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub source: String,
+    pub config_dir: Option<PathBuf>,
+    pub listen_addrs: Vec<String>,
+    pub tun_enabled: bool,
+    pub tun_name: String,
+    pub tun_mtu: usize,
+    pub tun_gateway_v4: String,
+    pub tun_gateway_v6: String,
+    pub server_addr: String,
+    pub server_port: u16,
+    pub uuid: [u8; 16],
+    pub sni: String,
+    pub allow_insecure: bool,
+    pub ws_path: String,
+    pub ws_host: String,
+    pub ws_headers: Vec<(String, String)>,
+    pub cn_doh_target: String,
+    pub cn_doh_host: String,
+    pub cn_doh_path: String,
+    pub overseas_doh_local: bool,
+    pub local_overseas_doh_target: String,
+    pub local_overseas_doh_host: String,
+    pub local_overseas_doh_path: String,
+    pub remote_doh_target: String,
+    pub remote_doh_host: String,
+    pub remote_doh_path: String,
+    pub bootstrap_dns: Option<IpAddr>,
+}
+
+static CONFIG: RwLock<Option<Arc<AppConfig>>> = RwLock::new(None);
+
+pub fn global() -> Arc<AppConfig> {
+    CONFIG
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .expect("config not initialized")
+}
+
+pub fn set_global(cfg: AppConfig) -> Arc<AppConfig> {
+    let arc = Arc::new(cfg);
+    *CONFIG.write().unwrap_or_else(|e| e.into_inner()) = Some(arc.clone());
+    arc
+}
+
+pub enum CliAction {
+    Run,
+    Version,
+    TestOk(String),
+}
+
+pub fn init_from_args() -> Result<CliAction, String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut config_path: Option<PathBuf> = None;
+    let mut test_only = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "version" | "-version" | "--version" | "-v" => return Ok(CliAction::Version),
+            "run" => {}
+            "-test" | "--test" | "test" => test_only = true,
+            "-c" | "-config" | "--config" => {
+                i += 1;
+                if i < args.len() {
+                    config_path = Some(PathBuf::from(&args[i]));
+                } else {
+                    return Err("missing path after -c / -config".into());
+                }
+            }
+            s if s.starts_with("-c=") => {
+                config_path = Some(PathBuf::from(&s[3..]));
+            }
+            s if s.starts_with("-config=") => {
+                config_path = Some(PathBuf::from(&s[8..]));
+            }
+            s if s.starts_with("--config=") => {
+                config_path = Some(PathBuf::from(&s[9..]));
+            }
+            s if !s.starts_with('-') && config_path.is_none() => {
+                config_path = Some(PathBuf::from(s));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let cfg = if let Some(path) = config_path {
+        load_from_file(&path)?
+    } else if let Some(default_path) = find_default_config() {
+        load_from_file(&default_path)?
+    } else {
+        return Err("config.json not found (pass -c <path> or place config.json beside exe)".into());
+    };
+
+    let summary = format!(
+        "source={} | inbounds={:?} | tun={} ({}) | server={}:{} | sni={} | ws_host={} | ws_path={} | dns_cn={}{}({}) | dns_overseas={}({}{}) | bootstrap={:?}",
+        cfg.source,
+        cfg.listen_addrs,
+        cfg.tun_enabled,
+        cfg.tun_name,
+        cfg.server_addr,
+        cfg.server_port,
+        cfg.sni,
+        cfg.ws_host,
+        cfg.ws_path,
+        cfg.cn_doh_host,
+        cfg.cn_doh_path,
+        cfg.cn_doh_target,
+        if cfg.overseas_doh_local { "local" } else { "remote" },
+        if cfg.overseas_doh_local {
+            &cfg.local_overseas_doh_host
+        } else {
+            &cfg.remote_doh_host
+        },
+        if cfg.overseas_doh_local {
+            &cfg.local_overseas_doh_path
+        } else {
+            &cfg.remote_doh_path
+        },
+        cfg.bootstrap_dns
+    );
+    let _ = set_global(cfg);
+
+    if test_only {
+        Ok(CliAction::TestOk(summary))
+    } else {
+        Ok(CliAction::Run)
+    }
+}
+
+fn find_default_config() -> Option<PathBuf> {
+    let cwd = PathBuf::from("config.json");
+    if cwd.is_file() {
+        return Some(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let beside = dir.join("config.json");
+        if beside.is_file() {
+            return Some(beside);
+        }
+    }
+    None
+}
+
+fn load_from_file(path: &Path) -> Result<AppConfig, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
+    let config_dir = path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf);
+    parse_json_str(&raw, &path.display().to_string(), config_dir)
+}
+
+pub fn parse_json_str(raw: &str, source: &str, config_dir: Option<PathBuf>) -> Result<AppConfig, String> {
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let parsed: XrayConfig = serde_json::from_str(clean)
+        .map_err(|e| format!("failed to parse config {source}: {e}"))?;
+
+    let mut listen_addrs = Vec::new();
+    let mut tun_enabled = false;
+    let mut tun_name = DEFAULT_TUN_NAME.to_string();
+    let mut tun_mtu = DEFAULT_TUN_MTU;
+    let mut tun_gateway_v4 = DEFAULT_TUN_GW_V4.to_string();
+    let mut tun_gateway_v6 = DEFAULT_TUN_GW_V6.to_string();
+
+    for inbound in parsed.inbounds.unwrap_or_default() {
+        let proto = inbound.protocol.as_deref().unwrap_or("").to_ascii_lowercase();
+        match proto.as_str() {
+            "mixed" | "socks" | "http" => {
+                if let Some(port) = inbound.port
+                    && port > 0
+                {
+                    let listen = inbound
+                        .listen
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("127.0.0.1");
+                    let addr = if listen.contains(':') && !listen.starts_with('[') {
+                        format!("[{listen}]:{port}")
+                    } else {
+                        format!("{listen}:{port}")
+                    };
+                    if !listen_addrs.contains(&addr) {
+                        listen_addrs.push(addr);
+                    }
+                }
+            }
+            "tun" => {
+                tun_enabled = true;
+                if let Some(settings) = inbound.settings {
+                    if let Some(n) = settings.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        tun_name = n.to_string();
+                    }
+                    if let Some(m) = settings
+                        .get("MTU")
+                        .or_else(|| settings.get("mtu"))
+                        .and_then(|v| v.as_u64())
+                    {
+                        tun_mtu = (m as usize).clamp(1280, 9000);
+                    }
+                    if let Some(gw) = settings.get("gateway") {
+                        let mut gws = Vec::new();
+                        if let Some(s) = gw.as_str() {
+                            gws.push(s);
+                        } else if let Some(arr) = gw.as_array() {
+                            for item in arr {
+                                if let Some(s) = item.as_str() {
+                                    gws.push(s);
+                                }
+                            }
+                        }
+                        for g in gws {
+                            if let Ok(net) = g.parse::<ipnet::IpNet>() {
+                                match net {
+                                    ipnet::IpNet::V4(_) => tun_gateway_v4 = g.to_string(),
+                                    ipnet::IpNet::V6(_) => tun_gateway_v6 = g.to_string(),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if listen_addrs.is_empty() && !tun_enabled {
+        listen_addrs.push(DEFAULT_LISTEN.into());
+    }
+
+    let vless_out = parsed
+        .outbounds
+        .unwrap_or_default()
+        .into_iter()
+        .find(|o| o.protocol.as_deref().unwrap_or("").eq_ignore_ascii_case("vless"))
+        .ok_or_else(|| format!("no vless outbound found in {source}"))?;
+
+    let vnext = vless_out
+        .settings
+        .and_then(|s| s.vnext)
+        .and_then(|mut v| (!v.is_empty()).then(|| v.remove(0)))
+        .ok_or_else(|| format!("vless outbound missing settings.vnext in {source}"))?;
+
+    let user = vnext
+        .users
+        .and_then(|mut u| (!u.is_empty()).then(|| u.remove(0)))
+        .ok_or_else(|| format!("vless outbound missing users[0] in {source}"))?;
+
+    let server_addr = vnext.address.trim().to_string();
+    if server_addr.is_empty() {
+        return Err(format!("vless outbound empty address in {source}"));
+    }
+    let server_port = vnext.port.unwrap_or(DEFAULT_SERVER_PORT);
+    let uuid = parse_uuid(&user.id)
+        .ok_or_else(|| format!("invalid vless uuid '{}' in {source}", user.id))?;
+
+    let stream = vless_out.stream_settings.unwrap_or_default();
+    let tls = stream.tls_settings.unwrap_or_default();
+    let ws = stream.ws_settings.unwrap_or_default();
+
+    let mut header_host: Option<String> = None;
+    let mut ws_headers = Vec::new();
+    for (k, v) in ws.headers.unwrap_or_default() {
+        if k.eq_ignore_ascii_case("host") {
+            if !v.trim().is_empty() {
+                header_host = Some(v.trim().to_string());
+            }
+        } else {
+            ws_headers.push((k, v));
+        }
+    }
+
+    let ws_host = ws
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(header_host)
+        .or_else(|| {
+            tls.server_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| server_addr.clone());
+
+    let sni = tls
+        .server_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| ws_host.clone());
+
+    let raw_path = ws.path.unwrap_or_else(|| "/".into());
+    let ws_path = if raw_path.starts_with('/') {
+        raw_path
+    } else {
+        format!("/{raw_path}")
+    };
+
+    let dns_cfg = parse_dns_config(parsed.dns.as_ref());
+
+    Ok(AppConfig {
+        source: source.to_string(),
+        config_dir,
+        listen_addrs,
+        tun_enabled,
+        tun_name,
+        tun_mtu,
+        tun_gateway_v4,
+        tun_gateway_v6,
+        server_addr,
+        server_port,
+        uuid,
+        sni,
+        allow_insecure: tls.allow_insecure.unwrap_or(false),
+        ws_path,
+        ws_host,
+        ws_headers,
+        cn_doh_target: dns_cfg.cn_target,
+        cn_doh_host: dns_cfg.cn_host,
+        cn_doh_path: dns_cfg.cn_path,
+        overseas_doh_local: dns_cfg.overseas_local,
+        local_overseas_doh_target: dns_cfg.local_overseas_target,
+        local_overseas_doh_host: dns_cfg.local_overseas_host,
+        local_overseas_doh_path: dns_cfg.local_overseas_path,
+        remote_doh_target: dns_cfg.remote_target,
+        remote_doh_host: dns_cfg.remote_host,
+        remote_doh_path: dns_cfg.remote_path,
+        bootstrap_dns: dns_cfg.bootstrap_dns,
+    })
+}
+
+struct ParsedDns {
+    cn_target: String,
+    cn_host: String,
+    cn_path: String,
+    overseas_local: bool,
+    local_overseas_target: String,
+    local_overseas_host: String,
+    local_overseas_path: String,
+    remote_target: String,
+    remote_host: String,
+    remote_path: String,
+    bootstrap_dns: Option<IpAddr>,
+}
+
+fn parse_dns_config(dns: Option<&serde_json::Value>) -> ParsedDns {
+    let mut out = ParsedDns {
+        cn_target: "223.5.5.5".into(),
+        cn_host: "dns.alidns.com".into(),
+        cn_path: "/dns-query".into(),
+        overseas_local: false,
+        local_overseas_target: "1.1.1.1".into(),
+        local_overseas_host: "cloudflare-dns.com".into(),
+        local_overseas_path: "/dns-query".into(),
+        remote_target: "8.8.8.8".into(),
+        remote_host: "dns.google".into(),
+        remote_path: "/dns-query".into(),
+        bootstrap_dns: None,
+    };
+
+    let Some(dns_obj) = dns.and_then(|v| v.as_object()) else {
+        return out;
+    };
+
+    if let Some(mode) = dns_obj.get("overseasMode").and_then(|v| v.as_str()) {
+        out.overseas_local = mode.eq_ignore_ascii_case("local");
+    }
+    if let Some(bs) = dns_obj
+        .get("bootstrapDns")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+    {
+        out.bootstrap_dns = Some(bs);
+    }
+
+    let mut hosts_ip: HashMap<String, IpAddr> = HashMap::new();
+    if let Some(hosts) = dns_obj.get("hosts").and_then(|v| v.as_object()) {
+        for (k, v) in hosts {
+            let key = k.trim().to_ascii_lowercase();
+            if let Some(ip) = v.as_str().and_then(|s| s.parse::<IpAddr>().ok()) {
+                hosts_ip.insert(key, ip);
+            } else if let Some(arr) = v.as_array() {
+                for item in arr {
+                    if let Some(ip) = item.as_str().and_then(|s| s.parse::<IpAddr>().ok()) {
+                        hosts_ip.insert(key, ip);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(servers) = dns_obj.get("servers").and_then(|v| v.as_array()) else {
+        return out;
+    };
+
+    let mut cn_set = false;
+    let mut local_overseas_set = false;
+    let mut remote_set = false;
+    for srv in servers {
+        let (addr, is_cn, is_default) = if let Some(s) = srv.as_str() {
+            (s, false, true)
+        } else if let Some(obj) = srv.as_object() {
+            let addr = obj.get("address").and_then(|v| v.as_str()).unwrap_or("");
+            let domains = obj.get("domains").and_then(|v| v.as_array());
+            let has_cn = domains
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .any(|d| d.eq_ignore_ascii_case("geosite:cn"))
+                })
+                .unwrap_or(false);
+            let is_def = domains.map(|arr| arr.is_empty()).unwrap_or(true);
+            let is_bootstrap = domains
+                .map(|arr| {
+                    !arr.is_empty()
+                        && arr
+                            .iter()
+                            .filter_map(|v| v.as_str())
+                            .all(|d| d.starts_with("full:"))
+                })
+                .unwrap_or(false);
+            if is_bootstrap && out.bootstrap_dns.is_none()
+                && let Ok(ip) = addr.trim().parse::<IpAddr>()
+            {
+                out.bootstrap_dns = Some(ip);
+            }
+            (addr, has_cn, is_def)
+        } else {
+            continue;
+        };
+
+        let Some((is_local_scheme, host, path)) = parse_doh_url(addr) else {
+            continue;
+        };
+        let target = resolve_doh_target(&host, &hosts_ip);
+        if is_cn && !cn_set {
+            out.cn_target = target;
+            out.cn_host = host;
+            out.cn_path = path;
+            cn_set = true;
+        } else if is_default && is_local_scheme && !local_overseas_set {
+            out.overseas_local = true;
+            out.local_overseas_target = target;
+            out.local_overseas_host = host;
+            out.local_overseas_path = path;
+            local_overseas_set = true;
+        } else if is_default && !is_local_scheme && !remote_set {
+            out.remote_target = target;
+            out.remote_host = host;
+            out.remote_path = path;
+            remote_set = true;
+        }
+    }
+
+    out
+}
+
+fn parse_doh_url(raw: &str) -> Option<(bool, String, String)> {
+    let trimmed = raw.trim();
+    let (is_local, rest) = if let Some(r) = trimmed.strip_prefix("https+local://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        (false, r)
+    } else {
+        return None;
+    };
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/dns-query"),
+    };
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    }
+    .trim();
+    if host.is_empty() {
+        return None;
+    }
+    Some((is_local, host.to_string(), path.to_string()))
+}
+
+fn resolve_doh_target(host: &str, hosts_ip: &HashMap<String, IpAddr>) -> String {
+    if host.parse::<IpAddr>().is_ok() {
+        return host.to_string();
+    }
+    let lower = host.to_ascii_lowercase();
+    if let Some(ip) = hosts_ip.get(&lower) {
+        return ip.to_string();
+    }
+    match lower.as_str() {
+        "dns.alidns.com" => "223.5.5.5".into(),
+        "doh.pub" => "1.12.12.12".into(),
+        "dns.google" => "8.8.8.8".into(),
+        "cloudflare-dns.com" | "1dot1dot1dot1.cloudflare-dns.com" | "one.one.one.one" => "1.1.1.1".into(),
+        "dns.quad9.net" => "9.9.9.9".into(),
+        _ => host.to_string(),
+    }
+}
+
+fn parse_uuid(s: &str) -> Option<[u8; 16]> {
+    let hex: String = s.chars().filter(|&c| c != '-').collect();
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+#[derive(Debug, Deserialize)]
+struct XrayConfig {
+    dns: Option<serde_json::Value>,
+    inbounds: Option<Vec<InboundConfig>>,
+    outbounds: Option<Vec<OutboundConfig>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InboundConfig {
+    listen: Option<String>,
+    port: Option<u16>,
+    protocol: Option<String>,
+    settings: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OutboundConfig {
+    protocol: Option<String>,
+    settings: Option<VlessSettings>,
+    #[serde(rename = "streamSettings")]
+    stream_settings: Option<StreamSettings>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VlessSettings {
+    vnext: Option<Vec<VnextConfig>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VnextConfig {
+    address: String,
+    port: Option<u16>,
+    users: Option<Vec<VlessUser>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VlessUser {
+    id: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StreamSettings {
+    #[serde(rename = "tlsSettings")]
+    tls_settings: Option<TlsSettings>,
+    #[serde(rename = "wsSettings")]
+    ws_settings: Option<WsSettings>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TlsSettings {
+    #[serde(rename = "serverName")]
+    server_name: Option<String>,
+    #[serde(rename = "allowInsecure")]
+    allow_insecure: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WsSettings {
+    path: Option<String>,
+    host: Option<String>,
+    headers: Option<HashMap<String, String>>,
+}

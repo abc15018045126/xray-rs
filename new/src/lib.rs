@@ -1,0 +1,1150 @@
+pub mod config;
+#[cfg(debug_assertions)]
+pub mod debug_panel;
+pub mod dns;
+pub mod pool;
+pub mod route;
+pub mod tun_windows;
+
+use futures_util::{SinkExt, StreamExt};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{HOST, HeaderName, HeaderValue};
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+pub type RawWs = WebSocketStream<TlsStream<TcpStream>>;
+
+static RESOLVED_SERVER_IPS: RwLock<Vec<IpAddr>> = RwLock::new(Vec::new());
+static TLS_CONNECTOR: RwLock<Option<TlsConnector>> = RwLock::new(None);
+static LOG_FILE: OnceLock<Mutex<File>> = OnceLock::new();
+static START_TIME: OnceLock<Instant> = OnceLock::new();
+static TRAFFIC_UP: AtomicU64 = AtomicU64::new(0);
+static TRAFFIC_DOWN: AtomicU64 = AtomicU64::new(0);
+
+pub fn take_traffic_stats() -> (u64, u64) {
+    (
+        TRAFFIC_UP.swap(0, Ordering::Relaxed),
+        TRAFFIC_DOWN.swap(0, Ordering::Relaxed),
+    )
+}
+
+pub fn log_line(msg: impl AsRef<str>) {
+    let elapsed = START_TIME.get_or_init(Instant::now).elapsed().as_secs_f64();
+    let line = format!("[{:7.3}s] {}", elapsed, msg.as_ref());
+    println!("{line}");
+    if let Some(lock) = LOG_FILE.get()
+        && let Ok(mut f) = lock.lock()
+    {
+        let _ = writeln!(f, "{line}");
+        let _ = f.flush();
+    }
+}
+
+fn build_tls_connector(allow_insecure: bool) -> TlsConnector {
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let builder = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .expect("tls versions");
+    let mut cfg = if allow_insecure {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertVerify))
+            .with_no_client_auth()
+    } else {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        builder.with_root_certificates(roots).with_no_client_auth()
+    };
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    TlsConnector::from(Arc::new(cfg))
+}
+
+fn tls_connector() -> TlsConnector {
+    if let Ok(g) = TLS_CONNECTOR.read()
+        && let Some(ref c) = *g
+    {
+        return c.clone();
+    }
+    let c = build_tls_connector(config::global().allow_insecure);
+    if let Ok(mut g) = TLS_CONNECTOR.write() {
+        *g = Some(c.clone());
+    }
+    c
+}
+
+#[derive(Debug)]
+struct NoCertVerify;
+
+impl ServerCertVerifier for NoCertVerify {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::RSA_PKCS1_SHA512,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PSS_SHA384,
+            SignatureScheme::RSA_PSS_SHA512,
+            SignatureScheme::ED25519,
+        ]
+    }
+}
+
+pub struct CoreHandle {
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    tun: Option<tun_windows::TunHandle>,
+}
+
+impl CoreHandle {
+    pub async fn shutdown(self) {
+        for t in self.tasks {
+            t.abort();
+        }
+        pool::clear().await;
+        if let Some(h) = self.tun {
+            h.shutdown().await;
+        }
+    }
+}
+
+#[cfg(unix)]
+pub async fn start_from_json(json: &str, tun_file: Option<std::fs::File>) -> Result<CoreHandle, String> {
+    let parsed = config::parse_json_str(json, "android-config", None)?;
+    let cfg = config::set_global(parsed);
+    if let Ok(mut g) = TLS_CONNECTOR.write() {
+        *g = Some(build_tls_connector(cfg.allow_insecure));
+    }
+    pool::clear().await;
+
+    let mut listeners = Vec::new();
+    for addr in &cfg.listen_addrs {
+        let l = TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("Failed to listen {addr}: {e}"))?;
+        listeners.push(l);
+    }
+
+    let resolved = resolve_server_ips(&cfg.server_addr, cfg.server_port)
+        .await
+        .map_err(|e| format!("Failed to resolve server {}: {e}", cfg.server_addr))?;
+    if let Ok(mut g) = RESOLVED_SERVER_IPS.write() {
+        *g = resolved;
+    }
+
+    let _ = route::global();
+    pool::start();
+
+    let tun = if let Some(file) = tun_file {
+        Some(
+            tun_windows::start_tun_file(file, cfg.tun_mtu)
+                .map_err(|e| format!("Android TUN start failed: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    let mut tasks = Vec::new();
+    for listener in listeners {
+        tasks.push(tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((conn, _)) => {
+                        tokio::spawn(async move {
+                            handle_mixed(conn).await;
+                        });
+                    }
+                    Err(_) => break,
+                }
+            }
+        }));
+    }
+
+    Ok(CoreHandle { tasks, tun })
+}
+
+pub async fn run_cli() {
+    match config::init_from_args() {
+        Ok(config::CliAction::Version) => {
+            println!("Xray 25.1.1 (mini-vless)");
+            return;
+        }
+        Ok(config::CliAction::TestOk(summary)) => {
+            println!("Configuration OK.\n{summary}");
+            return;
+        }
+        Ok(config::CliAction::Run) => {}
+        Err(e) => {
+            eprintln!("Config error: {e}");
+            std::process::exit(1);
+        }
+    }
+
+    let _ = START_TIME.set(Instant::now());
+    let log_path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("mini-vless.txt")))
+        .unwrap_or_else(|| std::path::PathBuf::from("mini-vless.txt"));
+    if let Ok(f) = OpenOptions::new().create(true).write(true).truncate(true).open(&log_path) {
+        let _ = LOG_FILE.set(Mutex::new(f));
+    }
+
+    let cfg = config::global();
+    log_line("== Mini VLESS v6.1 (Rust + Native TUN + Xray config.json) ==");
+    log_line(format!(
+        "== Config: {} | Log: {}",
+        cfg.source,
+        log_path.display()
+    ));
+    log_line(format!(
+        "== Server: {}:{} | SNI: {} | WS: {} (Host={}) | Insecure: {}",
+        cfg.server_addr, cfg.server_port, cfg.sni, cfg.ws_path, cfg.ws_host, cfg.allow_insecure
+    ));
+
+    let mut listeners = Vec::new();
+    for addr in &cfg.listen_addrs {
+        match TcpListener::bind(addr).await {
+            Ok(l) => {
+                log_line(format!("== SOCKS5/HTTP Listening: {addr}"));
+                listeners.push(l);
+            }
+            Err(e) => {
+                log_line(format!("Failed to listen {addr}: {e}"));
+                std::process::exit(1);
+            }
+        }
+    }
+
+    tun_windows::init_physical_interface();
+
+    let resolved = match resolve_server_ips(&cfg.server_addr, cfg.server_port).await {
+        Ok(ips) => ips,
+        Err(e) => {
+            log_line(format!("Failed to resolve server {}: {e}", cfg.server_addr));
+            std::process::exit(1);
+        }
+    };
+    log_line(format!("Server {} resolved to {:?}", cfg.server_addr, resolved));
+    if let Ok(mut g) = RESOLVED_SERVER_IPS.write() {
+        *g = resolved;
+    }
+
+    let _ = route::global();
+    pool::start();
+    #[cfg(debug_assertions)]
+    let _ = debug_panel::start_debug_server();
+
+    let tun_handle = if cfg.tun_enabled {
+        match tun_windows::start_tun().await {
+            Ok(h) => Some(h),
+            Err(e) => {
+                log_line(format!("TUN Start Failed: {e}"));
+                std::process::exit(1);
+            }
+        }
+    } else {
+        log_line("TUN: disabled (no tun inbound in config)");
+        None
+    };
+
+    for listener in listeners {
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((conn, _)) => {
+                        tokio::spawn(async move {
+                            handle_mixed(conn).await;
+                        });
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
+    let _ = tokio::signal::ctrl_c().await;
+    log_line("Shutting down and cleaning up TUN routes...");
+
+    if let Some(h) = tun_handle {
+        h.shutdown().await;
+    }
+}
+
+async fn handle_mixed(mut conn: TcpStream) {
+    let _ = conn.set_nodelay(true);
+    let mut first = [0u8; 1];
+    if conn.read_exact(&mut first).await.is_err() {
+        return;
+    }
+    if first[0] == 0x05 {
+        handle_socks5(conn).await;
+    } else {
+        handle_http(conn, first[0]).await;
+    }
+}
+
+async fn handle_socks5(mut conn: TcpStream) {
+    let mut nmethods = [0u8; 1];
+    if conn.read_exact(&mut nmethods).await.is_err() {
+        return;
+    }
+    let mut methods = vec![0u8; nmethods[0] as usize];
+    if conn.read_exact(&mut methods).await.is_err() {
+        return;
+    }
+    if conn.write_all(&[0x05, 0x00]).await.is_err() {
+        return;
+    }
+
+    let mut head = [0u8; 4];
+    if conn.read_exact(&mut head).await.is_err() || head[1] != 0x01 {
+        return;
+    }
+
+    let host = match head[3] {
+        0x01 => {
+            let mut ip = [0u8; 4];
+            if conn.read_exact(&mut ip).await.is_err() {
+                return;
+            }
+            Ipv4Addr::from(ip).to_string()
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            if conn.read_exact(&mut len).await.is_err() {
+                return;
+            }
+            let mut domain = vec![0u8; len[0] as usize];
+            if conn.read_exact(&mut domain).await.is_err() {
+                return;
+            }
+            match String::from_utf8(domain) {
+                Ok(s) => s,
+                Err(_) => return,
+            }
+        }
+        0x04 => {
+            let mut ip = [0u8; 16];
+            if conn.read_exact(&mut ip).await.is_err() {
+                return;
+            }
+            Ipv6Addr::from(ip).to_string()
+        }
+        _ => return,
+    };
+
+    let mut port_buf = [0u8; 2];
+    if conn.read_exact(&mut port_buf).await.is_err() {
+        return;
+    }
+    let port = u16::from_be_bytes(port_buf);
+
+    if is_direct_host(&host) {
+        match dial_direct_host(&host, port).await {
+            Ok(direct) => {
+                if conn.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.is_err() {
+                    return;
+                }
+                log_line(format!("[SOCKS5-DIRECT] -> {host}:{port}"));
+                bridge(conn, direct, &format!("SOCKS5-DIRECT {host}:{port}")).await;
+            }
+            Err(e) => {
+                log_line(format!("[SOCKS5-DIRECT] {host}:{port} failed: {e}"));
+                let _ = conn.write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+            }
+        }
+        return;
+    }
+
+    let remote = match dial_vless(&host, port).await {
+        Ok(r) => r,
+        Err(e) => {
+            log_line(format!("[SOCKS5] dial {host}:{port} failed: {e}"));
+            let _ = conn.write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+            return;
+        }
+    };
+    if conn.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.is_err() {
+        return;
+    }
+    log_line(format!("[SOCKS5] connected -> {host}:{port}"));
+    bridge(conn, remote, &format!("SOCKS5 {host}:{port}")).await;
+}
+
+async fn handle_http(mut conn: TcpStream, first_byte: u8) {
+    let mut buf = Vec::with_capacity(1024);
+    buf.push(first_byte);
+    let mut tmp = [0u8; 1024];
+    let hdr_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 16 * 1024 {
+            return;
+        }
+        match conn.read(&mut tmp).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    };
+
+    let header_str = String::from_utf8_lossy(&buf[..hdr_end]);
+    let first_line = header_str.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let Some((host, port)) = split_host_port(target, 443) else {
+            return;
+        };
+        if is_direct_host(&host) {
+            let mut direct = match dial_direct_host(&host, port).await {
+                Ok(d) => d,
+                Err(e) => {
+                    log_line(format!("[HTTP-DIRECT] CONNECT {host}:{port} failed: {e}"));
+                    let _ = conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                    return;
+                }
+            };
+            if conn.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.is_err() {
+                return;
+            }
+            if buf.len() > hdr_end && direct.write_all(&buf[hdr_end..]).await.is_err() {
+                return;
+            }
+            log_line(format!("[HTTP-DIRECT] CONNECT -> {host}:{port}"));
+            bridge(conn, direct, &format!("HTTP-DIRECT {host}:{port}")).await;
+            return;
+        }
+        let mut remote = match dial_vless(&host, port).await {
+            Ok(r) => r,
+            Err(e) => {
+                log_line(format!("[HTTP] CONNECT {host}:{port} failed: {e}"));
+                let _ = conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                return;
+            }
+        };
+        if conn.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.is_err() {
+            return;
+        }
+        if buf.len() > hdr_end && remote.write_all(&buf[hdr_end..]).await.is_err() {
+            return;
+        }
+        log_line(format!("[HTTP] CONNECT -> {host}:{port}"));
+        bridge(conn, remote, &format!("HTTP {host}:{port}")).await;
+    } else {
+        let host_hdr = header_str.lines().skip(1).find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("host").then(|| v.trim())
+        });
+        let Some(host_val) = host_hdr else { return; };
+        let Some((host, port)) = split_host_port(host_val, 80) else {
+            return;
+        };
+        let mut remote = match dial_vless(&host, port).await {
+            Ok(r) => r,
+            Err(e) => {
+                log_line(format!("[HTTP] dial {host}:{port} failed: {e}"));
+                return;
+            }
+        };
+        if remote.write_all(&buf).await.is_err() {
+            return;
+        }
+        bridge(conn, remote, &format!("HTTP {host}:{port}")).await;
+    }
+}
+
+pub fn is_server_ip(ip: IpAddr) -> bool {
+    RESOLVED_SERVER_IPS
+        .read()
+        .map(|ips| ips.contains(&ip))
+        .unwrap_or(false)
+}
+
+pub async fn handle_tun_conn<S>(conn: S, dest_addr: SocketAddr)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if is_server_ip(dest_addr.ip()) {
+        return;
+    }
+    if is_direct_ip(dest_addr.ip()) {
+        log_line(format!("[TUN-DIRECT] -> {dest_addr}"));
+        match dial_direct_addr(dest_addr).await {
+            Ok(direct) => bridge(conn, direct, &format!("TUN-DIRECT {dest_addr}")).await,
+            Err(e) => log_line(format!("[TUN-DIRECT] {dest_addr} failed: {e}")),
+        }
+        return;
+    }
+
+    let host = dest_addr.ip().to_string();
+    let port = dest_addr.port();
+    log_line(format!("[TUN-PROXY] -> {dest_addr}"));
+    let remote = match dial_vless(&host, port).await {
+        Ok(r) => r,
+        Err(e) => {
+            log_line(format!("[TUN-PROXY] Failed to dial VLESS for {dest_addr}: {e}"));
+            return;
+        }
+    };
+    bridge(conn, remote, &format!("TUN-PROXY {dest_addr}")).await;
+}
+
+async fn dial_direct_addr(endpoint: SocketAddr) -> io::Result<TcpStream> {
+    let domain = if endpoint.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::STREAM, None)?;
+    if !endpoint.ip().is_loopback() {
+        tun_windows::bind_physical_interface(&sock, domain)?;
+    }
+    let _ = sock.set_nodelay(true);
+    sock.set_nonblocking(true)?;
+    let async_sock = TcpSocket::from_std_stream(sock.into());
+    let tcp = tokio::time::timeout(Duration::from_secs(6), async_sock.connect(endpoint))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "direct TCP connect timeout"))??;
+    let _ = tcp.set_nodelay(true);
+    Ok(tcp)
+}
+
+pub async fn resolve_host_ip(host: &str, port: u16) -> io::Result<IpAddr> {
+    let clean = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return Ok(ip);
+    }
+    if let Some(bs_ip) = config::global().bootstrap_dns
+        && let Ok(ip) = query_bootstrap_udp(bs_ip, clean, tun_windows::is_ipv6_only()).await
+    {
+        return Ok(ip);
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean, port)).await?.collect();
+    if tun_windows::is_ipv6_only()
+        && let Some(v6) = addrs.iter().find(|a| a.is_ipv6())
+    {
+        return Ok(v6.ip());
+    }
+    addrs
+        .into_iter()
+        .next()
+        .map(|a| a.ip())
+        .ok_or_else(|| io::Error::other(format!("resolve {clean} empty")))
+}
+
+async fn query_bootstrap_udp(dns_ip: IpAddr, domain: &str, prefer_v6: bool) -> io::Result<IpAddr> {
+    let qtype: u16 = if prefer_v6 { 28 } else { 1 };
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&[0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in domain.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad domain"));
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0);
+    pkt.extend_from_slice(&qtype.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+
+    let domain_fam = if dns_ip.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let sock = socket2::Socket::new(domain_fam, socket2::Type::DGRAM, None)?;
+    tun_windows::bind_physical_interface(&sock, domain_fam)?;
+    sock.set_nonblocking(true)?;
+    let udp = tokio::net::UdpSocket::from_std(sock.into())?;
+    udp.send_to(&pkt, SocketAddr::new(dns_ip, 53)).await?;
+
+    let mut resp = [0u8; 512];
+    let n = tokio::time::timeout(Duration::from_secs(2), udp.recv(&mut resp))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bootstrap DNS timeout"))??;
+    if n < 12 {
+        return Err(io::Error::other("short bootstrap DNS reply"));
+    }
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]);
+    let mut pos = 12usize;
+    while pos < n && resp[pos] != 0 {
+        if resp[pos] & 0xc0 == 0xc0 {
+            pos += 2;
+            break;
+        }
+        pos += 1 + resp[pos] as usize;
+    }
+    if pos < n && resp[pos] == 0 {
+        pos += 1;
+    }
+    pos += 4;
+    for _ in 0..ancount {
+        if pos + 12 > n {
+            break;
+        }
+        if resp[pos] & 0xc0 == 0xc0 {
+            pos += 2;
+        } else {
+            while pos < n && resp[pos] != 0 {
+                pos += 1 + resp[pos] as usize;
+            }
+            pos += 1;
+        }
+        if pos + 10 > n {
+            break;
+        }
+        let rtype = u16::from_be_bytes([resp[pos], resp[pos + 1]]);
+        let rdlen = u16::from_be_bytes([resp[pos + 8], resp[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlen > n {
+            break;
+        }
+        if rtype == 1 && rdlen == 4 {
+            let b: [u8; 4] = resp[pos..pos + 4].try_into().unwrap();
+            return Ok(IpAddr::V4(Ipv4Addr::from(b)));
+        }
+        if rtype == 28 && rdlen == 16 {
+            let b: [u8; 16] = resp[pos..pos + 16].try_into().unwrap();
+            return Ok(IpAddr::V6(Ipv6Addr::from(b)));
+        }
+        pos += rdlen;
+    }
+    Err(io::Error::other("bootstrap DNS no answer"))
+}
+
+async fn dial_direct_host(host: &str, port: u16) -> io::Result<TcpStream> {
+    let ip = resolve_host_ip(host, port).await?;
+    dial_direct_addr(SocketAddr::new(ip, port)).await
+}
+
+#[cfg(debug_assertions)]
+fn is_direct_host(host: &str) -> bool {
+    route::global().is_direct_host(host) || debug_panel::should_bypass_direct(host)
+}
+
+#[cfg(not(debug_assertions))]
+fn is_direct_host(host: &str) -> bool {
+    route::global().is_direct_host(host)
+}
+
+#[cfg(debug_assertions)]
+fn is_direct_ip(ip: IpAddr) -> bool {
+    route::global().is_direct_ip(ip) || debug_panel::should_bypass_direct(&ip.to_string())
+}
+
+#[cfg(not(debug_assertions))]
+fn is_direct_ip(ip: IpAddr) -> bool {
+    route::global().is_direct_ip(ip)
+}
+
+#[cfg(not(debug_assertions))]
+async fn bridge<L, R>(mut local: L, mut remote: R, label: &str)
+where
+    L: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + AsyncWrite + Unpin,
+{
+    match tokio::io::copy_bidirectional_with_sizes(&mut local, &mut remote, 32 * 1024, 32 * 1024).await {
+        Ok((up, down)) => {
+            TRAFFIC_UP.fetch_add(up, Ordering::Relaxed);
+            TRAFFIC_DOWN.fetch_add(down, Ordering::Relaxed);
+            log_line(format!("[{label}] closed up={up}B down={down}B"));
+        }
+        Err(e) => log_line(format!("[{label}] bridge err: {e}")),
+    }
+}
+
+#[cfg(debug_assertions)]
+async fn bridge<L, R>(local: L, remote: R, label: &str)
+where
+    L: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut parts = label.split_whitespace();
+    let outbound = parts.next().unwrap_or("proxy");
+    let target = parts.next().unwrap_or("unknown");
+    let host = target.rsplit_once(':').map(|(a, _)| a).unwrap_or(target);
+    let is_direct = outbound.contains("DIRECT");
+    let t0 = Instant::now();
+    let cap_on = debug_panel::capture().is_enabled();
+    let cid = if cap_on {
+        Some(debug_panel::capture().next_conn_id())
+    } else {
+        None
+    };
+
+    let (mut lr, mut lw) = tokio::io::split(local);
+    let (mut rr, mut rw) = tokio::io::split(remote);
+
+    let up_fut = async {
+        let mut buf = vec![0u8; 32 * 1024];
+        let mut total = 0u64;
+        let mut started = false;
+        loop {
+            let n = lr.read(&mut buf).await?;
+            if n == 0 {
+                if !started {
+                    debug_panel::metrics().record_connect_start(host, outbound, is_direct, false, 0.0, None);
+                }
+                let _ = rw.shutdown().await;
+                break;
+            }
+            if !started {
+                started = true;
+                let feat = debug_panel::inspect_initial_payload(&buf[..n]);
+                debug_panel::metrics().record_connect_start(host, outbound, is_direct, false, 0.0, Some(feat));
+            }
+            if let Some(id) = cid {
+                debug_panel::capture().record_chunk(
+                    id,
+                    host,
+                    "local",
+                    target,
+                    debug_panel::Direction::ClientToServer,
+                    outbound,
+                    is_direct,
+                    &buf[..n],
+                );
+            }
+            rw.write_all(&buf[..n]).await?;
+            total += n as u64;
+        }
+        io::Result::Ok(total)
+    };
+
+    let down_fut = async {
+        let mut buf = vec![0u8; 32 * 1024];
+        let mut total = 0u64;
+        let mut first_down = true;
+        loop {
+            let n = rr.read(&mut buf).await?;
+            if n == 0 {
+                let _ = lw.shutdown().await;
+                break;
+            }
+            if first_down {
+                first_down = false;
+                debug_panel::metrics().record_ttfb(host, is_direct, t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            if let Some(id) = cid {
+                debug_panel::capture().record_chunk(
+                    id,
+                    host,
+                    "local",
+                    target,
+                    debug_panel::Direction::ServerToClient,
+                    outbound,
+                    is_direct,
+                    &buf[..n],
+                );
+            }
+            lw.write_all(&buf[..n]).await?;
+            total += n as u64;
+        }
+        io::Result::Ok(total)
+    };
+
+    let (up_res, down_res) = tokio::join!(up_fut, down_fut);
+    let flow = cid.and_then(|id| debug_panel::capture().flow_snapshot(id));
+    let dur_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    match (up_res, down_res) {
+        (Ok(up), Ok(down)) => {
+            debug_panel::metrics().record_connect_end(host, is_direct, up, down, dur_ms, flow);
+            log_line(format!("[{label}] closed up={up}B down={down}B"));
+        }
+        (Err(e), _) | (_, Err(e)) => {
+            debug_panel::metrics().record_connect_end(host, is_direct, 0, 0, dur_ms, flow);
+            log_line(format!("[{label}] bridge err: {e}"));
+        }
+    }
+}
+
+async fn resolve_server_ips(host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
+    let clean = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return Ok(vec![ip]);
+    }
+    let mut v4 = None;
+    let mut v6 = None;
+    if let Ok(addrs) = tokio::net::lookup_host((clean, port)).await {
+        for a in addrs {
+            if a.is_ipv4() && v4.is_none() {
+                v4 = Some(a.ip());
+            } else if a.is_ipv6() && v6.is_none() {
+                v6 = Some(a.ip());
+            }
+        }
+    }
+    if v4.is_none()
+        && let Some(bs) = config::global().bootstrap_dns
+        && let Ok(ip) = query_bootstrap_udp(bs, clean, false).await
+    {
+        v4 = Some(ip);
+    }
+    if v6.is_none()
+        && let Some(bs) = config::global().bootstrap_dns
+        && let Ok(ip) = query_bootstrap_udp(bs, clean, true).await
+    {
+        v6 = Some(ip);
+    }
+    let mut out = Vec::new();
+    if tun_windows::is_ipv6_only() {
+        if let Some(ip) = v6 { out.push(ip); }
+        if let Some(ip) = v4 { out.push(ip); }
+    } else {
+        if let Some(ip) = v4 { out.push(ip); }
+        if let Some(ip) = v6 { out.push(ip); }
+    }
+    if out.is_empty() {
+        return Err(io::Error::other(format!("resolve {clean} empty")));
+    }
+    Ok(out)
+}
+
+pub async fn dial_raw_websocket() -> io::Result<RawWs> {
+    let cfg = config::global();
+    let ips = RESOLVED_SERVER_IPS
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if ips.is_empty() {
+        return Err(io::Error::other("server IP not resolved"));
+    }
+    dial_raw_websocket_with(&cfg, &ips, &tls_connector()).await
+}
+
+pub async fn dial_vless_with_config(cfg: &config::AppConfig, host: &str, port: u16) -> io::Result<WsWrapper> {
+    let ips = resolve_server_ips(&cfg.server_addr, cfg.server_port).await?;
+    let tls = build_tls_connector(cfg.allow_insecure);
+    let ws = dial_raw_websocket_with(cfg, &ips, &tls).await?;
+    Ok(wrap_vless(ws, &cfg.uuid, host, port))
+}
+
+async fn dial_raw_websocket_with(
+    cfg: &config::AppConfig,
+    ips: &[IpAddr],
+    tls_conn: &TlsConnector,
+) -> io::Result<RawWs> {
+    let mut last_err = io::Error::other("no server IP");
+    let mut connected = None;
+    for &ip in ips {
+        let endpoint = SocketAddr::new(ip, cfg.server_port);
+        let domain = if endpoint.is_ipv4() {
+            socket2::Domain::IPV4
+        } else {
+            socket2::Domain::IPV6
+        };
+        let sock = match socket2::Socket::new(domain, socket2::Type::STREAM, None) {
+            Ok(s) => s,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        if let Err(e) = tun_windows::bind_physical_interface(&sock, domain) {
+            last_err = e;
+            continue;
+        }
+        let _ = sock.set_nodelay(true);
+        if let Err(e) = sock.set_nonblocking(true) {
+            last_err = e;
+            continue;
+        }
+        let async_sock = TcpSocket::from_std_stream(sock.into());
+        match tokio::time::timeout(Duration::from_secs(5), async_sock.connect(endpoint)).await {
+            Ok(Ok(tcp)) => {
+                let _ = tcp.set_nodelay(true);
+                connected = Some(tcp);
+                break;
+            }
+            Ok(Err(e)) => last_err = e,
+            Err(_) => last_err = io::Error::new(io::ErrorKind::TimedOut, "TCP connect timeout"),
+        }
+    }
+    let tcp = connected.ok_or(last_err)?;
+
+    let sni = ServerName::try_from(cfg.sni.clone())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid SNI"))?;
+    let tls = tokio::time::timeout(Duration::from_secs(5), tls_conn.connect(sni, tcp))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timeout"))??;
+
+    let ws_url = format!("wss://{}{}", cfg.ws_host, cfg.ws_path);
+    let mut req = ws_url
+        .into_client_request()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid WS URL: {e}")))?;
+    let host_val = HeaderValue::from_str(&cfg.ws_host)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid Host: {e}")))?;
+    req.headers_mut().insert(HOST, host_val);
+    for (k, v) in &cfg.ws_headers {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            req.headers_mut().insert(name, val);
+        }
+    }
+
+    let (ws, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio_tungstenite::client_async(req, tls),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WS handshake timeout"))?
+    .map_err(|e| io::Error::other(format!("WS handshake failed: {e}")))?;
+
+    Ok(ws)
+}
+
+fn wrap_vless(ws: RawWs, uuid: &[u8; 16], host: &str, port: u16) -> WsWrapper {
+    let mut header = Vec::with_capacity(64);
+    header.push(0x00);
+    header.extend_from_slice(uuid);
+    header.push(0x00);
+    header.push(0x01);
+    header.extend_from_slice(&port.to_be_bytes());
+
+    let clean = host.trim_matches(|c| c == '[' || c == ']');
+    match clean.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => {
+            header.push(0x01);
+            header.extend_from_slice(&v4.octets());
+        }
+        Ok(IpAddr::V6(v6)) => {
+            header.push(0x03);
+            header.extend_from_slice(&v6.octets());
+        }
+        Err(_) => {
+            let b = clean.as_bytes();
+            header.push(0x02);
+            header.push(b.len() as u8);
+            header.extend_from_slice(b);
+        }
+    }
+
+    WsWrapper::new(ws, header)
+}
+
+pub async fn dial_vless(host: &str, port: u16) -> io::Result<WsWrapper> {
+    #[cfg(debug_assertions)]
+    let (tid, t0) = {
+        let target = format!("{host}:{port}");
+        let tid = debug_panel::metrics().start_trace(host, &target, "vless");
+        debug_panel::metrics().update_trace_meta(tid, Some(host), Some("proxy"), Some("proxy"), None);
+        (tid, Instant::now())
+    };
+    let ws = match pool::take_or_dial().await {
+        Ok(ws) => {
+            #[cfg(debug_assertions)]
+            {
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                debug_panel::metrics().add_trace_step(tid, "WS/TLS 建连或复用", 0.0, ms, "ready");
+                debug_panel::metrics().finish_trace(tid, ms, None);
+            }
+            ws
+        }
+        Err(e) => {
+            #[cfg(debug_assertions)]
+            {
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let msg = e.to_string();
+                debug_panel::metrics().finish_trace(tid, ms, Some(&msg));
+                debug_panel::metrics().record_connect_failed(host, "proxy", false, ms, &msg);
+            }
+            return Err(e);
+        }
+    };
+    Ok(wrap_vless(ws, &config::global().uuid, host, port))
+}
+
+pub struct WsWrapper {
+    reader: DuplexStream,
+    writer: DuplexStream,
+}
+
+impl WsWrapper {
+    fn new(ws: RawWs, vless_header: Vec<u8>) -> Self {
+        let (mut ws_sink, mut ws_stream) = ws.split();
+        let (mut client_read, server_write) = tokio::io::duplex(64 * 1024);
+        let (server_read, mut client_write) = tokio::io::duplex(64 * 1024);
+        let (pong_tx, mut pong_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+
+        tokio::spawn(async move {
+            let mut pending_header = Some(vless_header);
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                tokio::select! {
+                    res = client_read.read(&mut buf) => match res {
+                        Ok(0) => {
+                            let cf = CloseFrame { code: CloseCode::Normal, reason: "".into() };
+                            let _ = tokio::time::timeout(Duration::from_secs(3), ws_sink.send(Message::Close(Some(cf)))).await;
+                            let _ = ws_sink.close().await;
+                            break;
+                        }
+                        Ok(n) => {
+                            let frame = if let Some(hdr) = pending_header.take() {
+                                let mut payload = buf[..n].to_vec();
+                                if payload.len() >= 5 && payload[0] == 0x16 && payload[1] == 0x03 {
+                                    let rec_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
+                                    if rec_len > 0 && rec_len < 16384 {
+                                        let target_len = 5 + rec_len;
+                                        let deadline = Instant::now() + Duration::from_millis(50);
+                                        while payload.len() < target_len && Instant::now() < deadline {
+                                            let rem = deadline.saturating_duration_since(Instant::now());
+                                            match tokio::time::timeout(rem, client_read.read(&mut buf)).await {
+                                                Ok(Ok(m)) if m > 0 => payload.extend_from_slice(&buf[..m]),
+                                                _ => break,
+                                            }
+                                        }
+                                    }
+                                }
+                                let mut combined = Vec::with_capacity(hdr.len() + payload.len());
+                                combined.extend_from_slice(&hdr);
+                                combined.extend_from_slice(&payload);
+                                combined
+                            } else {
+                                buf[..n].to_vec()
+                            };
+                            if ws_sink.send(Message::Binary(frame)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                    Some(payload) = pong_rx.recv() => {
+                        if ws_sink.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        tokio::spawn(async move {
+            let mut header_parsed = false;
+            let mut header_buf = Vec::with_capacity(16);
+            while let Some(item) = ws_stream.next().await {
+                match item {
+                    Ok(Message::Binary(bin)) => {
+                        if header_parsed {
+                            if !bin.is_empty() && client_write.write_all(&bin).await.is_err() {
+                                break;
+                            }
+                        } else {
+                            header_buf.extend_from_slice(&bin);
+                            if header_buf.len() >= 2 {
+                                let hdr_len = 2 + header_buf[1] as usize;
+                                if header_buf.len() >= hdr_len {
+                                    header_parsed = true;
+                                    if header_buf.len() > hdr_len
+                                        && client_write.write_all(&header_buf[hdr_len..]).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                    header_buf.clear();
+                                }
+                            }
+                        }
+                    }
+                    Ok(Message::Ping(payload)) => {
+                        let _ = pong_tx.try_send(payload);
+                    }
+                    Ok(Message::Close(_)) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            reader: server_read,
+            writer: server_write,
+        }
+    }
+}
+
+impl AsyncRead for WsWrapper {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.reader).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for WsWrapper {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.writer).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.writer).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.writer).poll_shutdown(cx)
+    }
+}
+
+fn split_host_port(raw: &str, default_port: u16) -> Option<(String, u16)> {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        return Some((host.to_string(), port));
+    }
+    if let Some((h, p)) = raw.rsplit_once(':')
+        && let Ok(port) = p.parse::<u16>()
+    {
+        return Some((h.to_string(), port));
+    }
+    (!raw.is_empty()).then(|| (raw.to_string(), default_port))
+}
