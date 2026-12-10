@@ -593,7 +593,7 @@ pub fn is_server_ip(ip: IpAddr) -> bool {
         .unwrap_or(false)
 }
 
-pub async fn handle_tun_conn<S>(conn: S, dest_addr: SocketAddr)
+pub async fn handle_tun_conn<S>(mut conn: S, dest_addr: SocketAddr)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -609,17 +609,78 @@ where
         return;
     }
 
-    let host = dest_addr.ip().to_string();
+    let mut peek_buf = vec![0u8; 4096];
+    let initial = match tokio::time::timeout(Duration::from_millis(200), conn.read(&mut peek_buf)).await {
+        Ok(Ok(0)) | Ok(Err(_)) => return,
+        Ok(Ok(n)) => peek_buf[..n].to_vec(),
+        Err(_) => Vec::new(),
+    };
+    let sniffed = sniff_tls_sni(&initial);
+    if let Some(ref sni) = sniffed
+        && is_direct_host(sni)
+    {
+        log_line(format!("[TUN-DIRECT] -> {sni}:{} ({dest_addr})", dest_addr.port()));
+        match dial_direct_addr(dest_addr).await {
+            Ok(mut direct) => {
+                if !initial.is_empty() && direct.write_all(&initial).await.is_err() {
+                    return;
+                }
+                bridge(conn, direct, &format!("TUN-DIRECT {sni}:{}", dest_addr.port())).await;
+            }
+            Err(e) => log_line(format!("[TUN-DIRECT] {sni} ({dest_addr}) failed: {e}")),
+        }
+        return;
+    }
+
+    let host = sniffed.unwrap_or_else(|| dest_addr.ip().to_string());
     let port = dest_addr.port();
-    log_line(format!("[TUN-PROXY] -> {dest_addr}"));
-    let remote = match dial_vless(&host, port).await {
+    log_line(format!("[TUN-PROXY] -> {host}:{port}"));
+    let mut remote = match dial_vless(&host, port).await {
         Ok(r) => r,
         Err(e) => {
-            log_line(format!("[TUN-PROXY] Failed to dial VLESS for {dest_addr}: {e}"));
+            log_line(format!("[TUN-PROXY] Failed to dial VLESS for {host}:{port}: {e}"));
             return;
         }
     };
-    bridge(conn, remote, &format!("TUN-PROXY {dest_addr}")).await;
+    if !initial.is_empty() && remote.write_all(&initial).await.is_err() {
+        return;
+    }
+    bridge(conn, remote, &format!("TUN-PROXY {host}:{port}")).await;
+}
+
+fn sniff_tls_sni(data: &[u8]) -> Option<String> {
+    if data.len() < 43 || data[0] != 0x16 || data[1] != 0x03 || data[5] != 0x01 {
+        return None;
+    }
+    let mut pos = 43usize;
+    let sid_len = *data.get(pos)? as usize;
+    pos = pos.checked_add(1 + sid_len)?;
+    let cs_len = u16::from_be_bytes([*data.get(pos)?, *data.get(pos + 1)?]) as usize;
+    pos = pos.checked_add(2 + cs_len)?;
+    let cm_len = *data.get(pos)? as usize;
+    pos = pos.checked_add(1 + cm_len)?;
+    let ext_total = u16::from_be_bytes([*data.get(pos)?, *data.get(pos + 1)?]) as usize;
+    pos += 2;
+    let end = pos.checked_add(ext_total)?.min(data.len());
+    while pos + 4 <= end {
+        let ext_type = u16::from_be_bytes([data[pos], data[pos + 1]]);
+        let ext_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+        pos += 4;
+        if pos + ext_len > end {
+            break;
+        }
+        if ext_type == 0x0000 && ext_len >= 5 {
+            let name_type = data[pos + 2];
+            let name_len = u16::from_be_bytes([data[pos + 3], data[pos + 4]]) as usize;
+            if name_type == 0x00 && 5 + name_len <= ext_len {
+                return std::str::from_utf8(&data[pos + 5..pos + 5 + name_len])
+                    .ok()
+                    .map(str::to_string);
+            }
+        }
+        pos += ext_len;
+    }
+    None
 }
 
 async fn dial_direct_addr(endpoint: SocketAddr) -> io::Result<TcpStream> {
@@ -1006,6 +1067,61 @@ async fn dial_raw_websocket_with(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timeout"))??;
 
+    if let Some(ed_b64) = early_data_b64 {
+        let mut tls = tls;
+        let ws_key = tokio_tungstenite::tungstenite::handshake::client::generate_key();
+        let mut raw_req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: {}\r\n",
+            cfg.ws_path, cfg.ws_host, ws_key, ed_b64
+        );
+        for (k, v) in &cfg.ws_headers {
+            if !k.contains(['\r', '\n']) && !v.contains(['\r', '\n']) {
+                raw_req.push_str(&format!("{k}: {v}\r\n"));
+            }
+        }
+        raw_req.push_str("\r\n");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tls.write_all(raw_req.as_bytes()).await?;
+            tls.flush().await
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WS early-data write timeout"))??;
+
+        let mut resp_buf = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 1024];
+        let hdr_end = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let n = tls.read(&mut tmp).await?;
+                if n == 0 {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "WS early-data EOF"));
+                }
+                resp_buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    return Ok(pos + 4);
+                }
+                if resp_buf.len() > 16 * 1024 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "WS response too large"));
+                }
+            }
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WS early-data handshake timeout"))??;
+
+        let status = String::from_utf8_lossy(&resp_buf[..hdr_end]);
+        let first_line = status.lines().next().unwrap_or("");
+        if !first_line.contains(" 101 ") && !first_line.ends_with(" 101") {
+            return Err(io::Error::other(format!("WS early-data rejected: {first_line}")));
+        }
+        let ws = WebSocketStream::from_partially_read(
+            tls,
+            resp_buf[hdr_end..].to_vec(),
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        return Ok(ws);
+    }
+
     let ws_url = format!("wss://{}{}", cfg.ws_host, cfg.ws_path);
     let mut req = ws_url
         .into_client_request()
@@ -1013,14 +1129,6 @@ async fn dial_raw_websocket_with(
     let host_val = HeaderValue::from_str(&cfg.ws_host)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid Host: {e}")))?;
     req.headers_mut().insert(HOST, host_val);
-    if let Some(ed_b64) = early_data_b64
-        && let Ok(val) = HeaderValue::from_str(ed_b64)
-    {
-        req.headers_mut().insert(
-            HeaderName::from_static("sec-websocket-protocol"),
-            val,
-        );
-    }
     for (k, v) in &cfg.ws_headers {
         if let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(k.as_bytes()),
@@ -1149,8 +1257,12 @@ impl WsWrapper {
 
             let ed_len = combined.len().min(max_ed);
             let b64 = base64url_encode(&combined[..ed_len]);
-            let Ok(mut ws) = dial_raw_websocket_ed(Some(&b64)).await else {
-                return;
+            let mut ws = match dial_raw_websocket_ed(Some(&b64)).await {
+                Ok(w) => w,
+                Err(e) => {
+                    log_line(format!("[WS-ED] dial failed: {e}"));
+                    return;
+                }
             };
             if combined.len() > ed_len
                 && ws.send(Message::Binary(combined[ed_len..].to_vec())).await.is_err()
