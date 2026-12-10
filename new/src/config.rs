@@ -11,6 +11,17 @@ const DEFAULT_TUN_GW_V4: &str = "10.0.0.1/24";
 const DEFAULT_TUN_GW_V6: &str = "fd00::1/64";
 const DEFAULT_TUN_MTU: usize = 1500;
 
+#[derive(Debug, Clone, Copy)]
+pub struct FragmentConfig {
+    pub tls_hello: bool,
+    pub packets_from: u64,
+    pub packets_to: u64,
+    pub len_min: usize,
+    pub len_max: usize,
+    pub delay_min_ms: u64,
+    pub delay_max_ms: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub source: String,
@@ -30,6 +41,7 @@ pub struct AppConfig {
     pub ws_ed: usize,
     pub ws_host: String,
     pub ws_headers: Vec<(String, String)>,
+    pub fragment: Option<FragmentConfig>,
     pub cn_doh_target: String,
     pub cn_doh_host: String,
     pub cn_doh_path: String,
@@ -247,12 +259,32 @@ pub fn parse_json_str(raw: &str, source: &str, config_dir: Option<PathBuf>) -> R
         listen_addrs.push(DEFAULT_LISTEN.into());
     }
 
-    let vless_out = parsed
-        .outbounds
-        .unwrap_or_default()
-        .into_iter()
-        .find(|o| o.protocol.as_deref().unwrap_or("").eq_ignore_ascii_case("vless"))
+    let outbounds = parsed.outbounds.unwrap_or_default();
+    let vless_idx = outbounds
+        .iter()
+        .position(|o| o.protocol.as_deref().unwrap_or("").eq_ignore_ascii_case("vless"))
         .ok_or_else(|| format!("no vless outbound found in {source}"))?;
+
+    let dialer_proxy_tag = outbounds[vless_idx]
+        .stream_settings
+        .as_ref()
+        .and_then(|s| s.sockopt.as_ref())
+        .and_then(|so| so.dialer_proxy.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let fragment = dialer_proxy_tag.as_deref().and_then(|tag| {
+        outbounds
+            .iter()
+            .find(|o| o.tag.as_deref() == Some(tag))
+            .and_then(|o| o.settings.as_ref())
+            .and_then(|s| s.fragment.as_ref())
+            .and_then(parse_fragment_config)
+    });
+
+    let mut outbounds = outbounds;
+    let vless_out = outbounds.remove(vless_idx);
 
     let settings = vless_out
         .settings
@@ -349,6 +381,7 @@ pub fn parse_json_str(raw: &str, source: &str, config_dir: Option<PathBuf>) -> R
         ws_ed,
         ws_host,
         ws_headers,
+        fragment,
         cn_doh_target: dns_cfg.cn_target,
         cn_doh_host: dns_cfg.cn_host,
         cn_doh_path: dns_cfg.cn_path,
@@ -557,6 +590,42 @@ fn parse_ws_ed(path: &str) -> (String, usize) {
     (clean, ed)
 }
 
+fn parse_range_u64(raw: Option<&str>, default: (u64, u64)) -> (u64, u64) {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default;
+    };
+    if let Some((a, b)) = s.split_once('-')
+        && let (Ok(lo), Ok(hi)) = (a.trim().parse::<u64>(), b.trim().parse::<u64>())
+    {
+        return (lo.min(hi), lo.max(hi));
+    }
+    if let Ok(v) = s.parse::<u64>() {
+        return (v, v);
+    }
+    default
+}
+
+fn parse_fragment_config(raw: &RawFragmentConfig) -> Option<FragmentConfig> {
+    let packets = raw.packets.as_deref().unwrap_or("tlshello").trim().to_ascii_lowercase();
+    let (tls_hello, packets_from, packets_to) = if packets.is_empty() || packets == "tlshello" {
+        (true, 0, 1)
+    } else {
+        let (a, b) = parse_range_u64(Some(&packets), (1, 3));
+        (false, a.max(1), b.max(a.max(1)))
+    };
+    let (len_lo, len_hi) = parse_range_u64(raw.length.as_deref(), (100, 200));
+    let (delay_min_ms, delay_max_ms) = parse_range_u64(raw.interval.as_deref(), (10, 20));
+    Some(FragmentConfig {
+        tls_hello,
+        packets_from,
+        packets_to,
+        len_min: (len_lo as usize).max(1),
+        len_max: (len_hi as usize).max(len_lo as usize).max(1),
+        delay_min_ms,
+        delay_max_ms,
+    })
+}
+
 fn parse_uuid(s: &str) -> Option<[u8; 16]> {
     let hex: String = s.chars().filter(|&c| c != '-').collect();
     if hex.len() != 32 {
@@ -586,6 +655,7 @@ struct InboundConfig {
 
 #[derive(Debug, Deserialize)]
 struct OutboundConfig {
+    tag: Option<String>,
     protocol: Option<String>,
     settings: Option<VlessSettings>,
     #[serde(rename = "streamSettings")]
@@ -598,6 +668,14 @@ struct VlessSettings {
     address: Option<String>,
     port: Option<u16>,
     id: Option<String>,
+    fragment: Option<RawFragmentConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawFragmentConfig {
+    packets: Option<String>,
+    length: Option<String>,
+    interval: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -618,6 +696,13 @@ struct StreamSettings {
     tls_settings: Option<TlsSettings>,
     #[serde(rename = "wsSettings")]
     ws_settings: Option<WsSettings>,
+    sockopt: Option<SockoptSettings>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SockoptSettings {
+    #[serde(rename = "dialerProxy")]
+    dialer_proxy: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]

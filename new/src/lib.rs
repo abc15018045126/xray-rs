@@ -7,10 +7,13 @@ pub mod route;
 pub mod tun_windows;
 
 use futures_util::{SinkExt, StreamExt};
+use rand::Rng;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
+use std::future::Future;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
@@ -29,7 +32,145 @@ use tokio_tungstenite::tungstenite::http::header::{HOST, HeaderName, HeaderValue
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
-pub type RawWs = WebSocketStream<TlsStream<TcpStream>>;
+pub type RawWs = WebSocketStream<TlsStream<OutboundTcp>>;
+
+pub struct OutboundTcp {
+    inner: TcpStream,
+    frag: Option<config::FragmentConfig>,
+    writes: u64,
+    pending: VecDeque<(Vec<u8>, usize, u64)>,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl OutboundTcp {
+    fn new(inner: TcpStream, frag: Option<config::FragmentConfig>) -> Self {
+        Self {
+            inner,
+            frag,
+            writes: 0,
+            pending: VecDeque::new(),
+            sleep: None,
+        }
+    }
+
+    fn rand_range(lo: usize, hi: usize) -> usize {
+        if lo >= hi {
+            lo
+        } else {
+            rand::thread_rng().gen_range(lo..=hi)
+        }
+    }
+
+    fn split_chunks(cfg: config::FragmentConfig, buf: &[u8], tls_record: bool) -> Vec<(Vec<u8>, u64)> {
+        let mut out = Vec::new();
+        let (header, data, tail) = if tls_record {
+            let rec_len = 5 + u16::from_be_bytes([buf[3], buf[4]]) as usize;
+            (&buf[..3], &buf[5..rec_len], &buf[rec_len..])
+        } else {
+            (&[][..], buf, &[][..])
+        };
+        let mut pos = 0;
+        while pos < data.len() {
+            let n = Self::rand_range(cfg.len_min, cfg.len_max).min(data.len() - pos);
+            let delay = Self::rand_range(cfg.delay_min_ms as usize, cfg.delay_max_ms as usize) as u64;
+            if tls_record {
+                let mut rec = Vec::with_capacity(5 + n);
+                rec.extend_from_slice(header);
+                rec.extend_from_slice(&(n as u16).to_be_bytes());
+                rec.extend_from_slice(&data[pos..pos + n]);
+                out.push((rec, delay));
+            } else {
+                out.push((data[pos..pos + n].to_vec(), delay));
+            }
+            pos += n;
+        }
+        if !tail.is_empty() {
+            out.push((tail.to_vec(), 0));
+        }
+        out
+    }
+
+    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            if let Some(sl) = self.sleep.as_mut() {
+                match sl.as_mut().poll(cx) {
+                    Poll::Ready(()) => self.sleep = None,
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            let Some((chunk, off, delay)) = self.pending.front_mut() else {
+                return Poll::Ready(Ok(()));
+            };
+            while *off < chunk.len() {
+                match Pin::new(&mut self.inner).poll_write(cx, &chunk[*off..]) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::WriteZero, "fragment write zero")));
+                    }
+                    Poll::Ready(Ok(n)) => *off += n,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            let d = *delay;
+            self.pending.pop_front();
+            if d > 0 && !self.pending.is_empty() {
+                self.sleep = Some(Box::pin(tokio::time::sleep(Duration::from_millis(d))));
+            }
+        }
+    }
+}
+
+impl AsyncRead for OutboundTcp {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for OutboundTcp {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let Some(cfg) = self.frag else {
+            return Pin::new(&mut self.inner).poll_write(cx, buf);
+        };
+        if !self.pending.is_empty() || self.sleep.is_some() {
+            match self.poll_drain(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.writes += 1;
+        let should_split_tls = cfg.tls_hello
+            && self.writes == 1
+            && buf.len() > 5
+            && buf[0] == 22
+            && buf.len() >= 5 + u16::from_be_bytes([buf[3], buf[4]]) as usize;
+        let should_split_raw =
+            !cfg.tls_hello && self.writes >= cfg.packets_from && self.writes <= cfg.packets_to;
+        if !should_split_tls && !should_split_raw {
+            return Pin::new(&mut self.inner).poll_write(cx, buf);
+        }
+        for (chunk, delay) in Self::split_chunks(cfg, buf, should_split_tls) {
+            self.pending.push_back((chunk, 0, delay));
+        }
+        let _ = self.poll_drain(cx)?;
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.pending.is_empty() || self.sleep.is_some() {
+            match self.poll_drain(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 static RESOLVED_SERVER_IPS: RwLock<Vec<IpAddr>> = RwLock::new(Vec::new());
 static TLS_CONNECTOR: RwLock<Option<TlsConnector>> = RwLock::new(None);
@@ -1112,6 +1253,7 @@ async fn dial_raw_websocket_with(
 
     let sni = ServerName::try_from(cfg.sni.clone())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid SNI"))?;
+    let tcp = OutboundTcp::new(tcp, cfg.fragment);
     let tls = match tokio::time::timeout(Duration::from_secs(5), tls_conn.connect(sni, tcp)).await {
         Ok(Ok(t)) => t,
         Ok(Err(e)) => {
