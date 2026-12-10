@@ -319,34 +319,37 @@ pub async fn start_tun() -> io::Result<TunHandle> {
     })
 }
 
-#[cfg(unix)]
-pub fn start_tun_file(file: std::fs::File, mtu: usize) -> io::Result<TunHandle> {
-    use std::io::{Read, Write};
-    let mut reader = file.try_clone()?;
-    let mut writer = file;
+#[cfg(not(windows))]
+pub fn start_tun_stream<S>(stream: S, mtu: usize) -> TunHandle
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut reader, mut writer) = tokio::io::split(stream);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_notify = Arc::new(Notify::new());
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(2048);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
-    let read_stop = stop.clone();
-    std::thread::Builder::new()
-        .name("android-tun-rx".into())
-        .spawn(move || {
-            let mut buf = vec![0u8; mtu.max(1500) + 128];
-            while !read_stop.load(Ordering::Relaxed) {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
+    let (read_stop, read_notify) = (stop.clone(), stop_notify.clone());
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; mtu.max(1500) + 128];
+        loop {
+            tokio::select! {
+                _ = read_notify.notified() => {
+                    if read_stop.load(Ordering::Relaxed) { break; }
+                }
+                res = reader.read(&mut buf) => match res {
+                    Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if in_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                        if in_tx.send(buf[..n].to_vec()).await.is_err() {
                             break;
                         }
                     }
-                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
                 }
             }
-        })?;
+        }
+    });
 
     let (write_stop, write_notify) = (stop.clone(), stop_notify.clone());
     tokio::spawn(async move {
@@ -357,7 +360,7 @@ pub fn start_tun_file(file: std::fs::File, mtu: usize) -> io::Result<TunHandle> 
                 }
                 pkt = out_rx.recv() => {
                     let Some(data) = pkt else { break; };
-                    if writer.write_all(&data).is_err() {
+                    if writer.write_all(&data).await.is_err() {
                         break;
                     }
                 }
@@ -366,7 +369,7 @@ pub fn start_tun_file(file: std::fs::File, mtu: usize) -> io::Result<TunHandle> 
     });
 
     spawn_stack(mtu.clamp(1280, 9000), in_rx, out_tx, stop.clone(), stop_notify.clone());
-    Ok(TunHandle { stop, stop_notify })
+    TunHandle { stop, stop_notify }
 }
 
 #[cfg(not(windows))]
@@ -478,6 +481,9 @@ fn handle_inbound_ip(
             let Ok(ip) = Ipv4Packet::new_checked(&pkt) else { return; };
             let src_ip = IpAddr::V4(Ipv4Addr::from(ip.src_addr().octets()));
             let dst_ip = IpAddr::V4(Ipv4Addr::from(ip.dst_addr().octets()));
+            if should_drop_tun_addr(src_ip, dst_ip) {
+                return;
+            }
             match ip.next_header() {
                 IpProtocol::Tcp => {
                     if let Ok(tcp) = TcpPacket::new_checked(ip.payload())
@@ -520,6 +526,9 @@ fn handle_inbound_ip(
             let Ok(ip) = Ipv6Packet::new_checked(&pkt) else { return; };
             let src_ip = IpAddr::V6(Ipv6Addr::from(ip.src_addr().octets()));
             let dst_ip = IpAddr::V6(Ipv6Addr::from(ip.dst_addr().octets()));
+            if should_drop_tun_addr(src_ip, dst_ip) {
+                return;
+            }
             match ip.next_header() {
                 IpProtocol::Tcp => {
                     if let Ok(tcp) = TcpPacket::new_checked(ip.payload())
@@ -558,6 +567,13 @@ fn handle_inbound_ip(
         }
         _ => {}
     }
+}
+
+fn should_drop_tun_addr(src: IpAddr, dst: IpAddr) -> bool {
+    if src.is_loopback() || dst.is_loopback() || dst.is_unspecified() || src.is_multicast() || dst.is_multicast() {
+        return true;
+    }
+    matches!(dst, IpAddr::V4(v4) if v4.is_broadcast())
 }
 
 fn spawn_tcp_conn(

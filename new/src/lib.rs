@@ -154,8 +154,11 @@ impl CoreHandle {
     }
 }
 
-#[cfg(unix)]
-pub async fn start_from_json(json: &str, tun_file: Option<std::fs::File>) -> Result<CoreHandle, String> {
+#[cfg(not(windows))]
+pub async fn start_from_json<S>(json: &str, tun_stream: Option<S>) -> Result<CoreHandle, String>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
     let parsed = config::parse_json_str(json, "android-config", None)?;
     let cfg = config::set_global(parsed);
     if let Ok(mut g) = TLS_CONNECTOR.write() {
@@ -181,14 +184,7 @@ pub async fn start_from_json(json: &str, tun_file: Option<std::fs::File>) -> Res
     let _ = route::global();
     pool::start();
 
-    let tun = if let Some(file) = tun_file {
-        Some(
-            tun_windows::start_tun_file(file, cfg.tun_mtu)
-                .map_err(|e| format!("Android TUN start failed: {e}"))?,
-        )
-    } else {
-        None
-    };
+    let tun = tun_stream.map(|s| tun_windows::start_tun_stream(s, cfg.tun_mtu));
 
     let mut tasks = Vec::new();
     for listener in listeners {
@@ -343,7 +339,14 @@ async fn handle_socks5(mut conn: TcpStream) {
     }
 
     let mut head = [0u8; 4];
-    if conn.read_exact(&mut head).await.is_err() || head[1] != 0x01 {
+    if conn.read_exact(&mut head).await.is_err() {
+        return;
+    }
+    if head[1] == 0x03 {
+        handle_socks5_udp_associate(conn, head[3]).await;
+        return;
+    }
+    if head[1] != 0x01 {
         return;
     }
 
@@ -415,6 +418,87 @@ async fn handle_socks5(mut conn: TcpStream) {
     }
     log_line(format!("[SOCKS5] connected -> {host}:{port}"));
     bridge(conn, remote, &format!("SOCKS5 {host}:{port}")).await;
+}
+
+async fn handle_socks5_udp_associate(mut conn: TcpStream, atyp: u8) {
+    let skip_len = match atyp {
+        0x01 => 4 + 2,
+        0x04 => 16 + 2,
+        0x03 => {
+            let mut l = [0u8; 1];
+            if conn.read_exact(&mut l).await.is_err() {
+                return;
+            }
+            l[0] as usize + 2
+        }
+        _ => return,
+    };
+    let mut discard = vec![0u8; skip_len];
+    if conn.read_exact(&mut discard).await.is_err() {
+        return;
+    }
+
+    let Ok(udp) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
+        let _ = conn.write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+        return;
+    };
+    let Ok(local_addr) = udp.local_addr() else { return; };
+    let port_b = local_addr.port().to_be_bytes();
+    let reply = [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, port_b[0], port_b[1]];
+    if conn.write_all(&reply).await.is_err() {
+        return;
+    }
+
+    let udp = Arc::new(udp);
+    let mut buf = vec![0u8; 4096];
+    let mut tcp_buf = [0u8; 64];
+    loop {
+        tokio::select! {
+            r = conn.read(&mut tcp_buf) => {
+                if matches!(r, Ok(0) | Err(_)) {
+                    break;
+                }
+            }
+            r = udp.recv_from(&mut buf) => {
+                let Ok((n, peer)) = r else { break; };
+                if n < 10 || buf[2] != 0 {
+                    continue;
+                }
+                let (hdr_len, dst_port) = match buf[3] {
+                    0x01 if n >= 10 => (10usize, u16::from_be_bytes([buf[8], buf[9]])),
+                    0x04 if n >= 22 => (22usize, u16::from_be_bytes([buf[20], buf[21]])),
+                    0x03 if n >= 7 => {
+                        let dlen = buf[4] as usize;
+                        if n < 7 + dlen {
+                            continue;
+                        }
+                        (7 + dlen, u16::from_be_bytes([buf[5 + dlen], buf[6 + dlen]]))
+                    }
+                    _ => continue,
+                };
+                if dst_port != 53 {
+                    continue;
+                }
+                let hdr = buf[..hdr_len].to_vec();
+                let query = buf[hdr_len..n].to_vec();
+                let u = udp.clone();
+                tokio::spawn(async move {
+                    if let Ok(Ok(resp)) = tokio::time::timeout(
+                        Duration::from_secs(6),
+                        dns::handle_dns_query(&query),
+                    )
+                    .await
+                        && !resp.is_empty()
+                    {
+                        let mut out = Vec::with_capacity(hdr.len() + resp.len());
+                        out.extend_from_slice(&hdr);
+                        out.extend_from_slice(&resp);
+                        let _ = u.send_to(&out, peer).await;
+                    }
+                });
+            }
+        }
+    }
 }
 
 async fn handle_http(mut conn: TcpStream, first_byte: u8) {

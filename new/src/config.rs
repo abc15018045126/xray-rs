@@ -252,24 +252,32 @@ pub fn parse_json_str(raw: &str, source: &str, config_dir: Option<PathBuf>) -> R
         .find(|o| o.protocol.as_deref().unwrap_or("").eq_ignore_ascii_case("vless"))
         .ok_or_else(|| format!("no vless outbound found in {source}"))?;
 
-    let vnext = vless_out
+    let settings = vless_out
         .settings
-        .and_then(|s| s.vnext)
-        .and_then(|mut v| (!v.is_empty()).then(|| v.remove(0)))
-        .ok_or_else(|| format!("vless outbound missing settings.vnext in {source}"))?;
+        .ok_or_else(|| format!("vless outbound missing settings in {source}"))?;
 
-    let user = vnext
-        .users
-        .and_then(|mut u| (!u.is_empty()).then(|| u.remove(0)))
-        .ok_or_else(|| format!("vless outbound missing users[0] in {source}"))?;
+    let (raw_addr, raw_port, raw_id) = if let Some(mut vnext_list) = settings.vnext
+        && !vnext_list.is_empty()
+    {
+        let vnext = vnext_list.remove(0);
+        let user = vnext
+            .users
+            .and_then(|mut u| (!u.is_empty()).then(|| u.remove(0)))
+            .ok_or_else(|| format!("vless outbound missing users[0] in {source}"))?;
+        (vnext.address, vnext.port, user.id)
+    } else if let (Some(addr), Some(id)) = (settings.address, settings.id) {
+        (addr, settings.port, id)
+    } else {
+        return Err(format!("vless outbound missing vnext or address/id in {source}"));
+    };
 
-    let server_addr = vnext.address.trim().to_string();
+    let server_addr = raw_addr.trim().to_string();
     if server_addr.is_empty() {
         return Err(format!("vless outbound empty address in {source}"));
     }
-    let server_port = vnext.port.unwrap_or(DEFAULT_SERVER_PORT);
-    let uuid = parse_uuid(&user.id)
-        .ok_or_else(|| format!("invalid vless uuid '{}' in {source}", user.id))?;
+    let server_port = raw_port.unwrap_or(DEFAULT_SERVER_PORT);
+    let uuid = parse_uuid(&raw_id)
+        .ok_or_else(|| format!("invalid vless uuid '{raw_id}' in {source}"))?;
 
     let stream = vless_out.stream_settings.unwrap_or_default();
     let tls = stream.tls_settings.unwrap_or_default();
@@ -559,6 +567,9 @@ struct OutboundConfig {
 #[derive(Debug, Deserialize)]
 struct VlessSettings {
     vnext: Option<Vec<VnextConfig>>,
+    address: Option<String>,
+    port: Option<u16>,
+    id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
