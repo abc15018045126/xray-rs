@@ -27,6 +27,7 @@ pub struct AppConfig {
     pub sni: String,
     pub allow_insecure: bool,
     pub ws_path: String,
+    pub ws_ed: usize,
     pub ws_host: String,
     pub ws_headers: Vec<(String, String)>,
     pub cn_doh_target: String,
@@ -109,7 +110,7 @@ pub fn init_from_args() -> Result<CliAction, String> {
     };
 
     let summary = format!(
-        "source={} | inbounds={:?} | tun={} ({}) | server={}:{} | sni={} | ws_host={} | ws_path={} | dns_cn={}{}({}) | dns_overseas={}({}{}) | bootstrap={:?}",
+        "source={} | inbounds={:?} | tun={} ({}) | server={}:{} | sni={} | ws_host={} | ws_path={} (ed={}) | dns_cn={}{}({}) | dns_overseas={}({}{}) | bootstrap={:?}",
         cfg.source,
         cfg.listen_addrs,
         cfg.tun_enabled,
@@ -119,6 +120,7 @@ pub fn init_from_args() -> Result<CliAction, String> {
         cfg.sni,
         cfg.ws_host,
         cfg.ws_path,
+        cfg.ws_ed,
         cfg.cn_doh_host,
         cfg.cn_doh_path,
         cfg.cn_doh_target,
@@ -320,11 +322,12 @@ pub fn parse_json_str(raw: &str, source: &str, config_dir: Option<PathBuf>) -> R
         .unwrap_or_else(|| ws_host.clone());
 
     let raw_path = ws.path.unwrap_or_else(|| "/".into());
-    let ws_path = if raw_path.starts_with('/') {
+    let norm_path = if raw_path.starts_with('/') {
         raw_path
     } else {
         format!("/{raw_path}")
     };
+    let (ws_path, ws_ed) = parse_ws_ed(&norm_path);
 
     let dns_cfg = parse_dns_config(parsed.dns.as_ref());
 
@@ -343,6 +346,7 @@ pub fn parse_json_str(raw: &str, source: &str, config_dir: Option<PathBuf>) -> R
         sni,
         allow_insecure: tls.allow_insecure.unwrap_or(false),
         ws_path,
+        ws_ed,
         ws_host,
         ws_headers,
         cn_doh_target: dns_cfg.cn_target,
@@ -527,6 +531,30 @@ fn resolve_doh_target(host: &str, hosts_ip: &HashMap<String, IpAddr>) -> String 
         "dns.quad9.net" => "9.9.9.9".into(),
         _ => host.to_string(),
     }
+}
+
+fn parse_ws_ed(path: &str) -> (String, usize) {
+    let Some((base, query)) = path.split_once('?') else {
+        return (path.to_string(), 0);
+    };
+    let mut ed = 0usize;
+    let mut kept = Vec::new();
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k.eq_ignore_ascii_case("ed")
+            && let Ok(n) = v.parse::<usize>()
+        {
+            ed = n.min(4096);
+        } else if !pair.is_empty() {
+            kept.push(pair);
+        }
+    }
+    let clean = if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    };
+    (clean, ed)
 }
 
 fn parse_uuid(s: &str) -> Option<[u8; 16]> {

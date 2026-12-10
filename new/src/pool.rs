@@ -1,14 +1,13 @@
 use crate::RawWs;
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
 
-const POOL_CAP: usize = 2;
-const CONN_TTL_SECS: u64 = 8;
-const IDLE_SLEEP_SECS: u64 = 15;
+const POOL_CAP: usize = 3;
+const CONN_TTL_SECS: u64 = 45;
 
 struct PrePool {
     queue: Mutex<VecDeque<(RawWs, Instant)>>,
@@ -18,11 +17,20 @@ struct PrePool {
 }
 
 static POOL: OnceLock<Arc<PrePool>> = OnceLock::new();
-static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+fn close_ws_gracefully(mut ws: RawWs) {
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(None)).await;
+    });
+}
 
 pub async fn clear() {
     if let Some(p) = POOL.get() {
-        p.queue.lock().await.clear();
+        let mut q = p.queue.lock().await;
+        while let Some((ws, _)) = q.pop_front() {
+            close_ws_gracefully(ws);
+        }
     }
 }
 
@@ -44,24 +52,34 @@ pub fn start() {
     tokio::spawn(async move {
         let ttl = Duration::from_secs(CONN_TTL_SECS);
         loop {
-            let idle_ms = (p.epoch.elapsed().as_millis() as u64)
-                .saturating_sub(p.last_activity_ms.load(Ordering::Relaxed));
-            if idle_ms >= IDLE_SLEEP_SECS * 1000 {
-                p.queue.lock().await.clear();
-                p.wake.notified().await;
-                continue;
-            }
             let len = {
                 let mut q = p.queue.lock().await;
                 while let Some((_, t)) = q.front() {
                     if t.elapsed() >= ttl {
-                        q.pop_front();
+                        if let Some((ws, _)) = q.pop_front() {
+                            close_ws_gracefully(ws);
+                        }
                     } else {
                         break;
                     }
                 }
                 q.len()
             };
+
+            let idle_ms = (p.epoch.elapsed().as_millis() as u64)
+                .saturating_sub(p.last_activity_ms.load(Ordering::Relaxed));
+            if idle_ms >= CONN_TTL_SECS * 1000 {
+                if len == 0 {
+                    p.wake.notified().await;
+                } else {
+                    tokio::select! {
+                        _ = p.wake.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    }
+                }
+                continue;
+            }
+
             if len >= POOL_CAP {
                 tokio::select! {
                     _ = p.wake.notified() => {}
@@ -69,11 +87,14 @@ pub fn start() {
                 }
                 continue;
             }
+
             match crate::dial_raw_websocket().await {
                 Ok(ws) => {
                     let mut q = p.queue.lock().await;
                     if q.len() < POOL_CAP {
                         q.push_back((ws, Instant::now()));
+                    } else {
+                        close_ws_gracefully(ws);
                     }
                     drop(q);
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -86,20 +107,27 @@ pub fn start() {
     });
 }
 
-pub async fn take_or_dial() -> io::Result<RawWs> {
-    if let Some(p) = POOL.get() {
-        let now_ms = p.epoch.elapsed().as_millis() as u64;
-        p.last_activity_ms.store(now_ms, Ordering::Relaxed);
-        p.wake.notify_one();
-        let ttl = Duration::from_secs(CONN_TTL_SECS);
-        let mut q = p.queue.lock().await;
-        while let Some((ws, created)) = q.pop_front() {
-            if created.elapsed() < ttl {
-                #[cfg(debug_assertions)]
-                crate::debug_panel::metrics().record_pool_reuse(&crate::config::global().server_addr, "pool");
-                return Ok(ws);
-            }
+pub async fn try_take() -> Option<RawWs> {
+    let p = POOL.get()?;
+    let now_ms = p.epoch.elapsed().as_millis() as u64;
+    p.last_activity_ms.store(now_ms, Ordering::Relaxed);
+    p.wake.notify_one();
+    let ttl = Duration::from_secs(CONN_TTL_SECS);
+    let mut q = p.queue.lock().await;
+    while let Some((ws, created)) = q.pop_front() {
+        if created.elapsed() < ttl {
+            #[cfg(debug_assertions)]
+            crate::debug_panel::metrics().record_pool_reuse(&crate::config::global().server_addr, "pool");
+            return Some(ws);
         }
+        close_ws_gracefully(ws);
+    }
+    None
+}
+
+pub async fn take_or_dial() -> io::Result<RawWs> {
+    if let Some(ws) = try_take().await {
+        return Ok(ws);
     }
     crate::dial_raw_websocket().await
 }

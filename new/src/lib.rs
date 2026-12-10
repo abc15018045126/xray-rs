@@ -934,6 +934,10 @@ async fn resolve_server_ips(host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
 }
 
 pub async fn dial_raw_websocket() -> io::Result<RawWs> {
+    dial_raw_websocket_ed(None).await
+}
+
+async fn dial_raw_websocket_ed(early_data_b64: Option<&str>) -> io::Result<RawWs> {
     let cfg = config::global();
     let ips = RESOLVED_SERVER_IPS
         .read()
@@ -942,13 +946,13 @@ pub async fn dial_raw_websocket() -> io::Result<RawWs> {
     if ips.is_empty() {
         return Err(io::Error::other("server IP not resolved"));
     }
-    dial_raw_websocket_with(&cfg, &ips, &tls_connector()).await
+    dial_raw_websocket_with(&cfg, &ips, &tls_connector(), early_data_b64).await
 }
 
 pub async fn dial_vless_with_config(cfg: &config::AppConfig, host: &str, port: u16) -> io::Result<WsWrapper> {
     let ips = resolve_server_ips(&cfg.server_addr, cfg.server_port).await?;
     let tls = build_tls_connector(cfg.allow_insecure);
-    let ws = dial_raw_websocket_with(cfg, &ips, &tls).await?;
+    let ws = dial_raw_websocket_with(cfg, &ips, &tls, None).await?;
     Ok(wrap_vless(ws, &cfg.uuid, host, port))
 }
 
@@ -956,6 +960,7 @@ async fn dial_raw_websocket_with(
     cfg: &config::AppConfig,
     ips: &[IpAddr],
     tls_conn: &TlsConnector,
+    early_data_b64: Option<&str>,
 ) -> io::Result<RawWs> {
     let mut last_err = io::Error::other("no server IP");
     let mut connected = None;
@@ -1008,6 +1013,14 @@ async fn dial_raw_websocket_with(
     let host_val = HeaderValue::from_str(&cfg.ws_host)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid Host: {e}")))?;
     req.headers_mut().insert(HOST, host_val);
+    if let Some(ed_b64) = early_data_b64
+        && let Ok(val) = HeaderValue::from_str(ed_b64)
+    {
+        req.headers_mut().insert(
+            HeaderName::from_static("sec-websocket-protocol"),
+            val,
+        );
+    }
     for (k, v) in &cfg.ws_headers {
         if let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(k.as_bytes()),
@@ -1028,7 +1041,7 @@ async fn dial_raw_websocket_with(
     Ok(ws)
 }
 
-fn wrap_vless(ws: RawWs, uuid: &[u8; 16], host: &str, port: u16) -> WsWrapper {
+fn build_vless_header(uuid: &[u8; 16], host: &str, port: u16) -> Vec<u8> {
     let mut header = Vec::with_capacity(64);
     header.push(0x00);
     header.extend_from_slice(uuid);
@@ -1053,11 +1066,23 @@ fn wrap_vless(ws: RawWs, uuid: &[u8; 16], host: &str, port: u16) -> WsWrapper {
             header.extend_from_slice(b);
         }
     }
+    header
+}
 
-    WsWrapper::new(ws, header)
+fn wrap_vless(ws: RawWs, uuid: &[u8; 16], host: &str, port: u16) -> WsWrapper {
+    WsWrapper::new(ws, build_vless_header(uuid, host, port))
 }
 
 pub async fn dial_vless(host: &str, port: u16) -> io::Result<WsWrapper> {
+    let cfg = config::global();
+    let header = build_vless_header(&cfg.uuid, host, port);
+    if let Some(ws) = pool::try_take().await {
+        return Ok(WsWrapper::new(ws, header));
+    }
+    if cfg.ws_ed > 0 {
+        return Ok(WsWrapper::new_early_data(header, cfg.ws_ed));
+    }
+
     #[cfg(debug_assertions)]
     let (tid, t0) = {
         let target = format!("{host}:{port}");
@@ -1086,7 +1111,7 @@ pub async fn dial_vless(host: &str, port: u16) -> io::Result<WsWrapper> {
             return Err(e);
         }
     };
-    Ok(wrap_vless(ws, &config::global().uuid, host, port))
+    Ok(WsWrapper::new(ws, header))
 }
 
 pub struct WsWrapper {
@@ -1096,96 +1121,43 @@ pub struct WsWrapper {
 
 impl WsWrapper {
     fn new(ws: RawWs, vless_header: Vec<u8>) -> Self {
-        let (mut ws_sink, mut ws_stream) = ws.split();
+        let (client_read, server_write) = tokio::io::duplex(64 * 1024);
+        let (server_read, client_write) = tokio::io::duplex(64 * 1024);
+        spawn_ws_pump(ws, Some(vless_header), client_read, client_write);
+        Self {
+            reader: server_read,
+            writer: server_write,
+        }
+    }
+
+    fn new_early_data(vless_header: Vec<u8>, max_ed: usize) -> Self {
         let (mut client_read, server_write) = tokio::io::duplex(64 * 1024);
-        let (server_read, mut client_write) = tokio::io::duplex(64 * 1024);
-        let (pong_tx, mut pong_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let (server_read, client_write) = tokio::io::duplex(64 * 1024);
 
         tokio::spawn(async move {
-            let mut pending_header = Some(vless_header);
             let mut buf = vec![0u8; 32 * 1024];
-            loop {
-                tokio::select! {
-                    res = client_read.read(&mut buf) => match res {
-                        Ok(0) => {
-                            let cf = CloseFrame { code: CloseCode::Normal, reason: "".into() };
-                            let _ = tokio::time::timeout(Duration::from_secs(3), ws_sink.send(Message::Close(Some(cf)))).await;
-                            let _ = ws_sink.close().await;
-                            break;
-                        }
-                        Ok(n) => {
-                            let frame = if let Some(hdr) = pending_header.take() {
-                                let mut payload = buf[..n].to_vec();
-                                if payload.len() >= 5 && payload[0] == 0x16 && payload[1] == 0x03 {
-                                    let rec_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
-                                    if rec_len > 0 && rec_len < 16384 {
-                                        let target_len = 5 + rec_len;
-                                        let deadline = Instant::now() + Duration::from_millis(50);
-                                        while payload.len() < target_len && Instant::now() < deadline {
-                                            let rem = deadline.saturating_duration_since(Instant::now());
-                                            match tokio::time::timeout(rem, client_read.read(&mut buf)).await {
-                                                Ok(Ok(m)) if m > 0 => payload.extend_from_slice(&buf[..m]),
-                                                _ => break,
-                                            }
-                                        }
-                                    }
-                                }
-                                let mut combined = Vec::with_capacity(hdr.len() + payload.len());
-                                combined.extend_from_slice(&hdr);
-                                combined.extend_from_slice(&payload);
-                                combined
-                            } else {
-                                buf[..n].to_vec()
-                            };
-                            if ws_sink.send(Message::Binary(frame)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    },
-                    Some(payload) = pong_rx.recv() => {
-                        if ws_sink.send(Message::Pong(payload)).await.is_err() {
-                            break;
-                        }
-                    }
+            let first_payload = match client_read.read(&mut buf).await {
+                Ok(n) if n > 0 => {
+                    let initial = buf[..n].to_vec();
+                    coalesce_tls_hello(&mut client_read, &initial, &mut buf).await
                 }
-            }
-        });
+                _ => return,
+            };
+            let mut combined = Vec::with_capacity(vless_header.len() + first_payload.len());
+            combined.extend_from_slice(&vless_header);
+            combined.extend_from_slice(&first_payload);
 
-        tokio::spawn(async move {
-            let mut header_parsed = false;
-            let mut header_buf = Vec::with_capacity(16);
-            while let Some(item) = ws_stream.next().await {
-                match item {
-                    Ok(Message::Binary(bin)) => {
-                        if header_parsed {
-                            if !bin.is_empty() && client_write.write_all(&bin).await.is_err() {
-                                break;
-                            }
-                        } else {
-                            header_buf.extend_from_slice(&bin);
-                            if header_buf.len() >= 2 {
-                                let hdr_len = 2 + header_buf[1] as usize;
-                                if header_buf.len() >= hdr_len {
-                                    header_parsed = true;
-                                    if header_buf.len() > hdr_len
-                                        && client_write.write_all(&header_buf[hdr_len..]).await.is_err()
-                                    {
-                                        break;
-                                    }
-                                    header_buf.clear();
-                                }
-                            }
-                        }
-                    }
-                    Ok(Message::Ping(payload)) => {
-                        let _ = pong_tx.try_send(payload);
-                    }
-                    Ok(Message::Close(_)) => break,
-                    Ok(_) => {}
-                    Err(_) => break,
-                }
+            let ed_len = combined.len().min(max_ed);
+            let b64 = base64url_encode(&combined[..ed_len]);
+            let Ok(mut ws) = dial_raw_websocket_ed(Some(&b64)).await else {
+                return;
+            };
+            if combined.len() > ed_len
+                && ws.send(Message::Binary(combined[ed_len..].to_vec())).await.is_err()
+            {
+                return;
             }
+            spawn_ws_pump(ws, None, client_read, client_write);
         });
 
         Self {
@@ -1193,6 +1165,128 @@ impl WsWrapper {
             writer: server_write,
         }
     }
+}
+
+async fn coalesce_tls_hello(client_read: &mut DuplexStream, initial: &[u8], buf: &mut [u8]) -> Vec<u8> {
+    let mut payload = initial.to_vec();
+    if payload.len() >= 5 && payload[0] == 0x16 && payload[1] == 0x03 {
+        let rec_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
+        if rec_len > 0 && rec_len < 16384 {
+            let target_len = 5 + rec_len;
+            let deadline = Instant::now() + Duration::from_millis(50);
+            while payload.len() < target_len && Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, client_read.read(buf)).await {
+                    Ok(Ok(m)) if m > 0 => payload.extend_from_slice(&buf[..m]),
+                    _ => break,
+                }
+            }
+        }
+    }
+    payload
+}
+
+fn spawn_ws_pump(
+    ws: RawWs,
+    mut pending_header: Option<Vec<u8>>,
+    mut client_read: DuplexStream,
+    mut client_write: DuplexStream,
+) {
+    let (mut ws_sink, mut ws_stream) = ws.split();
+    let (pong_tx, mut pong_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            tokio::select! {
+                res = client_read.read(&mut buf) => match res {
+                    Ok(0) => {
+                        let cf = CloseFrame { code: CloseCode::Normal, reason: "".into() };
+                        let _ = tokio::time::timeout(Duration::from_secs(3), ws_sink.send(Message::Close(Some(cf)))).await;
+                        let _ = ws_sink.close().await;
+                        break;
+                    }
+                    Ok(n) => {
+                        let frame = if let Some(hdr) = pending_header.take() {
+                            let initial = buf[..n].to_vec();
+                            let payload = coalesce_tls_hello(&mut client_read, &initial, &mut buf).await;
+                            let mut combined = Vec::with_capacity(hdr.len() + payload.len());
+                            combined.extend_from_slice(&hdr);
+                            combined.extend_from_slice(&payload);
+                            combined
+                        } else {
+                            buf[..n].to_vec()
+                        };
+                        if ws_sink.send(Message::Binary(frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                },
+                Some(payload) = pong_rx.recv() => {
+                    if ws_sink.send(Message::Pong(payload)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        let mut header_parsed = false;
+        let mut header_buf = Vec::with_capacity(16);
+        while let Some(item) = ws_stream.next().await {
+            match item {
+                Ok(Message::Binary(bin)) => {
+                    if header_parsed {
+                        if !bin.is_empty() && client_write.write_all(&bin).await.is_err() {
+                            break;
+                        }
+                    } else {
+                        header_buf.extend_from_slice(&bin);
+                        if header_buf.len() >= 2 {
+                            let hdr_len = 2 + header_buf[1] as usize;
+                            if header_buf.len() >= hdr_len {
+                                header_parsed = true;
+                                if header_buf.len() > hdr_len
+                                    && client_write.write_all(&header_buf[hdr_len..]).await.is_err()
+                                {
+                                    break;
+                                }
+                                header_buf.clear();
+                            }
+                        }
+                    }
+                }
+                Ok(Message::Ping(payload)) => {
+                    let _ = pong_tx.try_send(payload);
+                }
+                Ok(Message::Close(_)) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+fn base64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        }
+    }
+    out
 }
 
 impl AsyncRead for WsWrapper {
