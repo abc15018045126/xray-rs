@@ -773,14 +773,24 @@ where
         Err(_) => Vec::new(),
     };
     let sniffed = sniff_host(&initial);
-    let mut action = route::global().decide(sniffed.as_deref(), Some(dest_addr.ip()), Some(dest_addr.port()));
-    #[cfg(debug_assertions)]
-    if action == config::RouteAction::Proxy
-        && (sniffed.as_deref().is_some_and(debug_panel::should_bypass_direct)
-            || debug_panel::should_bypass_direct(&dest_addr.ip().to_string()))
-    {
-        action = config::RouteAction::Direct;
-    }
+    let action = {
+        let base = route::global().decide(sniffed.as_deref(), Some(dest_addr.ip()), Some(dest_addr.port()));
+        #[cfg(debug_assertions)]
+        {
+            if base == config::RouteAction::Proxy
+                && (sniffed.as_deref().is_some_and(debug_panel::should_bypass_direct)
+                    || debug_panel::should_bypass_direct(&dest_addr.ip().to_string()))
+            {
+                config::RouteAction::Direct
+            } else {
+                base
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            base
+        }
+    };
     match action {
         config::RouteAction::Block => {
             log_line(format!(
