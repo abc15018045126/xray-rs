@@ -135,6 +135,45 @@ fn pick_direct_target<'a>(configured: &'a str, host: &'a str) -> &'a str {
     }
 }
 
+fn push_pool<S>(pool: &'static Mutex<Vec<(S, Instant)>>, conn: S) {
+    if let Ok(mut p) = pool.lock()
+        && p.len() < 8
+    {
+        p.push((conn, Instant::now()));
+    }
+}
+
+async fn query_pooled_doh<S, F, Fut>(
+    pool: &'static Mutex<Vec<(S, Instant)>>,
+    host: &str,
+    path: &str,
+    query: &[u8],
+    connect: F,
+) -> io::Result<Vec<u8>>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = io::Result<S>>,
+{
+    let mut tls = if let Some(mut existing) = pop_fresh(pool) {
+        match doh_roundtrip(&mut existing, host, path, query).await {
+            Ok(resp) => {
+                push_pool(pool, existing);
+                return Ok(resp);
+            }
+            Err(_) => {
+                let _ = existing.shutdown().await;
+                connect().await?
+            }
+        }
+    } else {
+        connect().await?
+    };
+    let resp = doh_roundtrip(&mut tls, host, path, query).await?;
+    push_pool(pool, tls);
+    Ok(resp)
+}
+
 async fn query_direct_doh(
     pool: &'static Mutex<Vec<(TlsStream<TcpStream>, Instant)>>,
     target: &str,
@@ -142,32 +181,7 @@ async fn query_direct_doh(
     path: &str,
     query: &[u8],
 ) -> io::Result<Vec<u8>> {
-    let mut tls = if let Some(mut existing) = pop_fresh(pool) {
-        match doh_roundtrip(&mut existing, host, path, query).await {
-            Ok(resp) => {
-                if let Ok(mut p) = pool.lock()
-                    && p.len() < 8
-                {
-                    p.push((existing, Instant::now()));
-                }
-                return Ok(resp);
-            }
-            Err(_) => {
-                let _ = existing.shutdown().await;
-                connect_direct_doh(target, host).await?
-            }
-        }
-    } else {
-        connect_direct_doh(target, host).await?
-    };
-
-    let resp = doh_roundtrip(&mut tls, host, path, query).await?;
-    if let Ok(mut p) = pool.lock()
-        && p.len() < 8
-    {
-        p.push((tls, Instant::now()));
-    }
-    Ok(resp)
+    query_pooled_doh(pool, host, path, query, || connect_direct_doh(target, host)).await
 }
 
 async fn connect_direct_doh(target: &str, host: &str) -> io::Result<TlsStream<TcpStream>> {
@@ -196,32 +210,14 @@ async fn connect_direct_doh(target: &str, host: &str) -> io::Result<TlsStream<Tc
 
 async fn query_remote_doh(query: &[u8]) -> io::Result<Vec<u8>> {
     let cfg = crate::config::global();
-    let mut tls = if let Some(mut existing) = pop_fresh(remote_google_pool()) {
-        match doh_roundtrip(&mut existing, &cfg.remote_doh_host, &cfg.remote_doh_path, query).await {
-            Ok(resp) => {
-                if let Ok(mut p) = remote_google_pool().lock()
-                    && p.len() < 8
-                {
-                    p.push((existing, Instant::now()));
-                }
-                return Ok(resp);
-            }
-            Err(_) => {
-                let _ = existing.shutdown().await;
-                connect_remote_doh().await?
-            }
-        }
-    } else {
-        connect_remote_doh().await?
-    };
-
-    let resp = doh_roundtrip(&mut tls, &cfg.remote_doh_host, &cfg.remote_doh_path, query).await?;
-    if let Ok(mut p) = remote_google_pool().lock()
-        && p.len() < 8
-    {
-        p.push((tls, Instant::now()));
-    }
-    Ok(resp)
+    query_pooled_doh(
+        remote_google_pool(),
+        &cfg.remote_doh_host,
+        &cfg.remote_doh_path,
+        query,
+        connect_remote_doh,
+    )
+    .await
 }
 
 async fn connect_remote_doh() -> io::Result<TlsStream<crate::WsWrapper>> {

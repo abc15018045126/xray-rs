@@ -537,45 +537,31 @@ fn parse_geoip_entry(buf: &[u8], target_upper: &str) -> Option<GeoIpIndex> {
     Some(idx)
 }
 
-fn merge_u32(v: &mut Vec<(u32, u32)>) {
-    if v.len() <= 1 {
-        return;
-    }
-    v.sort_unstable();
-    let mut w = 0usize;
-    for i in 1..v.len() {
-        let (s, e) = v[i];
-        if s <= v[w].1.saturating_add(1) {
-            if e > v[w].1 {
-                v[w].1 = e;
+macro_rules! impl_merge {
+    ($name:ident, $t:ty) => {
+        fn $name(v: &mut Vec<($t, $t)>) {
+            if v.len() <= 1 {
+                return;
             }
-        } else {
-            w += 1;
-            v[w] = (s, e);
-        }
-    }
-    v.truncate(w + 1);
-}
-
-fn merge_u128(v: &mut Vec<(u128, u128)>) {
-    if v.len() <= 1 {
-        return;
-    }
-    v.sort_unstable();
-    let mut w = 0usize;
-    for i in 1..v.len() {
-        let (s, e) = v[i];
-        if s <= v[w].1.saturating_add(1) {
-            if e > v[w].1 {
-                v[w].1 = e;
+            v.sort_unstable();
+            let mut w = 0usize;
+            for i in 1..v.len() {
+                let (s, e) = v[i];
+                if s <= v[w].1.saturating_add(1) {
+                    if e > v[w].1 {
+                        v[w].1 = e;
+                    }
+                } else {
+                    w += 1;
+                    v[w] = (s, e);
+                }
             }
-        } else {
-            w += 1;
-            v[w] = (s, e);
+            v.truncate(w + 1);
         }
-    }
-    v.truncate(w + 1);
+    };
 }
+impl_merge!(merge_u32, u32);
+impl_merge!(merge_u128, u128);
 
 fn cidr_v4(ip: [u8; 4], prefix: u32) -> (u32, u32) {
     let addr = u32::from_be_bytes(ip);

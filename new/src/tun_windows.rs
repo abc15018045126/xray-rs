@@ -471,93 +471,57 @@ fn handle_inbound_ip(
     if pkt.is_empty() {
         return;
     }
-    match pkt[0] >> 4 {
+    let (src_ip, dst_ip, dst_ep_ip, proto, payload) = match pkt[0] >> 4 {
         4 => {
             let Ok(ip) = Ipv4Packet::new_checked(&pkt) else { return; };
-            let src_ip = IpAddr::V4(Ipv4Addr::from(ip.src_addr().octets()));
-            let dst_ip = IpAddr::V4(Ipv4Addr::from(ip.dst_addr().octets()));
-            if should_drop_tun_addr(src_ip, dst_ip) {
-                return;
-            }
-            match ip.next_header() {
-                IpProtocol::Tcp => {
-                    if let Ok(tcp) = TcpPacket::new_checked(ip.payload())
-                        && tcp.syn()
-                        && !tcp.ack()
-                    {
-                        let flow = (SocketAddr::new(src_ip, tcp.src_port()), SocketAddr::new(dst_ip, tcp.dst_port()));
-                        if active_flows.insert(flow) {
-                            spawn_tcp_conn(
-                                IpEndpoint::new(IpAddress::Ipv4(ip.dst_addr()), tcp.dst_port()),
-                                flow,
-                                sockets,
-                                conns,
-                                wake,
-                            );
-                        }
-                    }
-                    device.rx_queue.push_back(pkt);
-                }
-                IpProtocol::Udp => {
-                    if let Ok(udp) = UdpPacket::new_checked(ip.payload())
-                        && udp.dst_port() == 53
-                    {
-                        let src = SocketAddr::new(src_ip, udp.src_port());
-                        let dst = SocketAddr::new(dst_ip, udp.dst_port());
-                        let query = udp.payload().to_vec();
-                        let tx = out_tx.clone();
-                        tokio::spawn(async move {
-                            forward_dns_doh(query, src, dst, tx).await;
-                        });
-                    }
-                }
-                IpProtocol::Icmp => device.rx_queue.push_back(pkt),
-                _ => {}
-            }
+            (
+                IpAddr::V4(Ipv4Addr::from(ip.src_addr().octets())),
+                IpAddr::V4(Ipv4Addr::from(ip.dst_addr().octets())),
+                IpAddress::Ipv4(ip.dst_addr()),
+                ip.next_header(),
+                ip.payload(),
+            )
         }
         6 => {
             let Ok(ip) = Ipv6Packet::new_checked(&pkt) else { return; };
-            let src_ip = IpAddr::V6(Ipv6Addr::from(ip.src_addr().octets()));
-            let dst_ip = IpAddr::V6(Ipv6Addr::from(ip.dst_addr().octets()));
-            if should_drop_tun_addr(src_ip, dst_ip) {
-                return;
+            (
+                IpAddr::V6(Ipv6Addr::from(ip.src_addr().octets())),
+                IpAddr::V6(Ipv6Addr::from(ip.dst_addr().octets())),
+                IpAddress::Ipv6(ip.dst_addr()),
+                ip.next_header(),
+                ip.payload(),
+            )
+        }
+        _ => return,
+    };
+    if should_drop_tun_addr(src_ip, dst_ip) {
+        return;
+    }
+    match proto {
+        IpProtocol::Tcp => {
+            if let Ok(tcp) = TcpPacket::new_checked(payload)
+                && tcp.syn()
+                && !tcp.ack()
+            {
+                let flow = (SocketAddr::new(src_ip, tcp.src_port()), SocketAddr::new(dst_ip, tcp.dst_port()));
+                if active_flows.insert(flow) {
+                    spawn_tcp_conn(IpEndpoint::new(dst_ep_ip, tcp.dst_port()), flow, sockets, conns, wake);
+                }
             }
-            match ip.next_header() {
-                IpProtocol::Tcp => {
-                    if let Ok(tcp) = TcpPacket::new_checked(ip.payload())
-                        && tcp.syn()
-                        && !tcp.ack()
-                    {
-                        let flow = (SocketAddr::new(src_ip, tcp.src_port()), SocketAddr::new(dst_ip, tcp.dst_port()));
-                        if active_flows.insert(flow) {
-                            spawn_tcp_conn(
-                                IpEndpoint::new(IpAddress::Ipv6(ip.dst_addr()), tcp.dst_port()),
-                                flow,
-                                sockets,
-                                conns,
-                                wake,
-                            );
-                        }
-                    }
-                    device.rx_queue.push_back(pkt);
-                }
-                IpProtocol::Udp => {
-                    if let Ok(udp) = UdpPacket::new_checked(ip.payload())
-                        && udp.dst_port() == 53
-                    {
-                        let src = SocketAddr::new(src_ip, udp.src_port());
-                        let dst = SocketAddr::new(dst_ip, udp.dst_port());
-                        let query = udp.payload().to_vec();
-                        let tx = out_tx.clone();
-                        tokio::spawn(async move {
-                            forward_dns_doh(query, src, dst, tx).await;
-                        });
-                    }
-                }
-                IpProtocol::Icmpv6 => device.rx_queue.push_back(pkt),
-                _ => {}
+            device.rx_queue.push_back(pkt);
+        }
+        IpProtocol::Udp => {
+            if let Ok(udp) = UdpPacket::new_checked(payload)
+                && udp.dst_port() == 53
+            {
+                let src = SocketAddr::new(src_ip, udp.src_port());
+                let dst = SocketAddr::new(dst_ip, udp.dst_port());
+                let query = udp.payload().to_vec();
+                let tx = out_tx.clone();
+                tokio::spawn(async move { forward_dns_doh(query, src, dst, tx).await });
             }
         }
+        IpProtocol::Icmp | IpProtocol::Icmpv6 => device.rx_queue.push_back(pkt),
         _ => {}
     }
 }

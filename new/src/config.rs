@@ -808,15 +808,11 @@ fn parse_ip_matcher(raw: &str) -> Option<IpMatcher> {
     if s.is_empty() {
         return None;
     }
-    if let Some(rest) = s.strip_prefix("geoip:") {
-        let (negate, tag) = match rest.strip_prefix('!') {
-            Some(t) => (true, t.trim().to_ascii_lowercase()),
-            None => (false, rest.trim().to_ascii_lowercase()),
-        };
-        return (!tag.is_empty()).then_some(IpMatcher::Geoip { tag, negate });
-    }
-    if let Some(rest) = s.strip_prefix("ext:") {
-        let raw_tag = rest.rsplit(':').next().unwrap_or("").trim();
+    if let Some(raw_tag) = s
+        .strip_prefix("geoip:")
+        .or_else(|| s.strip_prefix("ext:").and_then(|r| r.rsplit(':').next()))
+    {
+        let raw_tag = raw_tag.trim();
         let (negate, tag) = match raw_tag.strip_prefix('!') {
             Some(t) => (true, t.trim().to_ascii_lowercase()),
             None => (false, raw_tag.to_ascii_lowercase()),
