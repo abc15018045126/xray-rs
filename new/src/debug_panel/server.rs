@@ -1,7 +1,3 @@
-//! Debug-only lightweight HTTP server exposing ultra-simple AI endpoints
-//! and backend data for the Dioxus debug panel.
-//! Compiled exclusively under `#[cfg(debug_assertions)]`.
-
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -40,9 +36,8 @@ struct ProbeRequest {
     target: String,
 }
 
-/// Spawn the debug HTTP + AI API server on `bind_addr` (default `127.0.0.1:19876`).
 pub fn spawn_server(bind_addr: String) -> tokio::task::JoinHandle<()> {
-    // Background 1-second resource sampler so CPU% is always warm and accurate
+
     tokio::spawn(async {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
@@ -82,7 +77,6 @@ async fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
     let mut buf = vec![0u8; 16384];
     let mut read_len = 0usize;
 
-    // Read HTTP request header (+ small JSON body)
     loop {
         let n = stream.read(&mut buf[read_len..]).await?;
         if n == 0 {
@@ -223,7 +217,6 @@ async fn route(
             let report: ResourceReport = resources().report();
             let sites = metrics().sites(None);
 
-            // Aggregate load by outbound (proxy / direct / block / dns)
             #[derive(Serialize)]
             struct OutboundLoad {
                 outbound: String,
@@ -364,7 +357,7 @@ async fn route(
         }
 
         ("GET", "/ai/bypass") => {
-            // Allow convenient GET shortcuts like /ai/bypass?on=1 or /ai/bypass?off=1 for simple AI clients
+
             if query.contains_key("on") || query.contains_key("off") {
                 let enabled = query.get("on").map(|v| v != "0" && v != "false").unwrap_or(false)
                     && !query.contains_key("off");
@@ -397,7 +390,7 @@ async fn route(
                 let cfg = metrics().set_bypass(enabled, domains);
                 json_ok(&cfg)
             } else {
-                // Toggle if empty body
+
                 let cur = metrics().bypass_config();
                 let cfg = metrics().set_bypass(!cur.enabled, None);
                 json_ok(&cfg)

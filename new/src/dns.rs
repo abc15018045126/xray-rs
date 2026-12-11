@@ -10,10 +10,13 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
+const DOH_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const DOH_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
+
 static DOH_TLS: OnceLock<TlsConnector> = OnceLock::new();
-static CN_DOH_POOL: OnceLock<Mutex<Vec<TlsStream<TcpStream>>>> = OnceLock::new();
-static LOCAL_CF_POOL: OnceLock<Mutex<Vec<TlsStream<TcpStream>>>> = OnceLock::new();
-static REMOTE_GOOGLE_POOL: OnceLock<Mutex<Vec<TlsStream<crate::WsWrapper>>>> = OnceLock::new();
+static CN_DOH_POOL: OnceLock<Mutex<Vec<(TlsStream<TcpStream>, Instant)>>> = OnceLock::new();
+static LOCAL_CF_POOL: OnceLock<Mutex<Vec<(TlsStream<TcpStream>, Instant)>>> = OnceLock::new();
+static REMOTE_GOOGLE_POOL: OnceLock<Mutex<Vec<(TlsStream<crate::WsWrapper>, Instant)>>> = OnceLock::new();
 static DNS_CACHE: OnceLock<Mutex<HashMap<Vec<u8>, (Vec<u8>, Instant)>>> = OnceLock::new();
 
 fn doh_tls() -> &'static TlsConnector {
@@ -30,16 +33,36 @@ fn doh_tls() -> &'static TlsConnector {
     })
 }
 
-fn cn_doh_pool() -> &'static Mutex<Vec<TlsStream<TcpStream>>> {
+fn cn_doh_pool() -> &'static Mutex<Vec<(TlsStream<TcpStream>, Instant)>> {
     CN_DOH_POOL.get_or_init(|| Mutex::new(Vec::with_capacity(8)))
 }
 
-fn local_cf_pool() -> &'static Mutex<Vec<TlsStream<TcpStream>>> {
+fn local_cf_pool() -> &'static Mutex<Vec<(TlsStream<TcpStream>, Instant)>> {
     LOCAL_CF_POOL.get_or_init(|| Mutex::new(Vec::with_capacity(8)))
 }
 
-fn remote_google_pool() -> &'static Mutex<Vec<TlsStream<crate::WsWrapper>>> {
+fn remote_google_pool() -> &'static Mutex<Vec<(TlsStream<crate::WsWrapper>, Instant)>> {
     REMOTE_GOOGLE_POOL.get_or_init(|| Mutex::new(Vec::with_capacity(8)))
+}
+
+fn pop_fresh<S: AsyncWrite + Send + Unpin + 'static>(pool: &'static Mutex<Vec<(S, Instant)>>) -> Option<S> {
+    let mut expired = Vec::new();
+    let mut fresh = None;
+    if let Ok(mut p) = pool.lock() {
+        while let Some((conn, last_used)) = p.pop() {
+            if last_used.elapsed() < DOH_IDLE_TIMEOUT {
+                fresh = Some(conn);
+                break;
+            }
+            expired.push(conn);
+        }
+    }
+    for mut conn in expired {
+        tokio::spawn(async move {
+            let _ = conn.shutdown().await;
+        });
+    }
+    fresh
 }
 
 fn dns_cache() -> &'static Mutex<HashMap<Vec<u8>, (Vec<u8>, Instant)>> {
@@ -113,24 +136,26 @@ fn pick_direct_target<'a>(configured: &'a str, host: &'a str) -> &'a str {
 }
 
 async fn query_direct_doh(
-    pool: &'static Mutex<Vec<TlsStream<TcpStream>>>,
+    pool: &'static Mutex<Vec<(TlsStream<TcpStream>, Instant)>>,
     target: &str,
     host: &str,
     path: &str,
     query: &[u8],
 ) -> io::Result<Vec<u8>> {
-    let pooled = pool.lock().ok().and_then(|mut p| p.pop());
-    let mut tls = if let Some(mut existing) = pooled {
+    let mut tls = if let Some(mut existing) = pop_fresh(pool) {
         match doh_roundtrip(&mut existing, host, path, query).await {
             Ok(resp) => {
                 if let Ok(mut p) = pool.lock()
                     && p.len() < 8
                 {
-                    p.push(existing);
+                    p.push((existing, Instant::now()));
                 }
                 return Ok(resp);
             }
-            Err(_) => connect_direct_doh(target, host).await?,
+            Err(_) => {
+                let _ = existing.shutdown().await;
+                connect_direct_doh(target, host).await?
+            }
         }
     } else {
         connect_direct_doh(target, host).await?
@@ -140,7 +165,7 @@ async fn query_direct_doh(
     if let Ok(mut p) = pool.lock()
         && p.len() < 8
     {
-        p.push(tls);
+        p.push((tls, Instant::now()));
     }
     Ok(resp)
 }
@@ -171,18 +196,20 @@ async fn connect_direct_doh(target: &str, host: &str) -> io::Result<TlsStream<Tc
 
 async fn query_remote_doh(query: &[u8]) -> io::Result<Vec<u8>> {
     let cfg = crate::config::global();
-    let pooled = remote_google_pool().lock().ok().and_then(|mut p| p.pop());
-    let mut tls = if let Some(mut existing) = pooled {
+    let mut tls = if let Some(mut existing) = pop_fresh(remote_google_pool()) {
         match doh_roundtrip(&mut existing, &cfg.remote_doh_host, &cfg.remote_doh_path, query).await {
             Ok(resp) => {
                 if let Ok(mut p) = remote_google_pool().lock()
                     && p.len() < 8
                 {
-                    p.push(existing);
+                    p.push((existing, Instant::now()));
                 }
                 return Ok(resp);
             }
-            Err(_) => connect_remote_doh().await?,
+            Err(_) => {
+                let _ = existing.shutdown().await;
+                connect_remote_doh().await?
+            }
         }
     } else {
         connect_remote_doh().await?
@@ -192,7 +219,7 @@ async fn query_remote_doh(query: &[u8]) -> io::Result<Vec<u8>> {
     if let Ok(mut p) = remote_google_pool().lock()
         && p.len() < 8
     {
-        p.push(tls);
+        p.push((tls, Instant::now()));
     }
     Ok(resp)
 }
@@ -206,6 +233,17 @@ async fn connect_remote_doh() -> io::Result<TlsStream<crate::WsWrapper>> {
 }
 
 async fn doh_roundtrip<S: AsyncRead + AsyncWrite + Unpin>(
+    tls: &mut S,
+    host: &str,
+    path: &str,
+    query: &[u8],
+) -> io::Result<Vec<u8>> {
+    tokio::time::timeout(DOH_QUERY_TIMEOUT, doh_roundtrip_inner(tls, host, path, query))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DoH roundtrip timeout"))?
+}
+
+async fn doh_roundtrip_inner<S: AsyncRead + AsyncWrite + Unpin>(
     tls: &mut S,
     host: &str,
     path: &str,

@@ -806,7 +806,7 @@ where
                 .unwrap_or_else(|| dest_addr.to_string());
             log_line(format!("[TUN-DIRECT] -> {label} ({dest_addr})"));
             let t_dial = Instant::now();
-            match dial_direct_addr(dest_addr).await {
+            match dial_direct_with_fallback(dest_addr, sniffed.as_deref()).await {
                 Ok(mut direct) => {
                     let dial_ms = t_dial.elapsed().as_secs_f64() * 1000.0;
                     if !initial.is_empty() && direct.write_all(&initial).await.is_err() {
@@ -910,6 +910,30 @@ fn sniff_tls_sni(data: &[u8]) -> Option<String> {
         pos += ext_len;
     }
     None
+}
+
+async fn dial_direct_with_fallback(dest_addr: SocketAddr, sniffed_host: Option<&str>) -> io::Result<TcpStream> {
+    match dial_direct_addr(dest_addr).await {
+        Ok(s) => Ok(s),
+        Err(first_err) => {
+            let Some(host) = sniffed_host else {
+                return Err(first_err);
+            };
+            let prefer_v6 = !dest_addr.is_ipv6();
+            if let Some(bs_ip) = config::global().bootstrap_dns
+                && let Ok(alt_ip) = query_bootstrap_udp(bs_ip, host, prefer_v6).await
+                && alt_ip.is_ipv6() == prefer_v6
+            {
+                return dial_direct_addr(SocketAddr::new(alt_ip, dest_addr.port())).await;
+            }
+            if let Ok(addrs) = tokio::net::lookup_host((host, dest_addr.port())).await
+                && let Some(alt) = addrs.into_iter().find(|a| a.is_ipv6() == prefer_v6)
+            {
+                return dial_direct_addr(alt).await;
+            }
+            Err(first_err)
+        }
+    }
 }
 
 async fn dial_direct_addr(endpoint: SocketAddr) -> io::Result<TcpStream> {

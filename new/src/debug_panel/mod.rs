@@ -1,9 +1,3 @@
-//! Debug-only telemetry, direct kernel bypass, traffic feature inspector,
-//! and ultra-simple AI API for `xray-rs`.
-//!
-//! This entire module is gated behind `#[cfg(debug_assertions)]` in `src/lib.rs`,
-//! so it has ZERO runtime or binary overhead in `--release` builds.
-
 pub mod capture;
 pub mod metrics;
 pub mod probe;
@@ -43,13 +37,10 @@ pub fn resources_snapshot() -> ResourceSnapshot {
     resources().latest()
 }
 
-/// Returns true if direct kernel bypass (no-proxy) mode is active for `host`.
 pub fn should_bypass_direct(host: &str) -> bool {
     metrics().should_bypass(host)
 }
 
-/// Start the debug HTTP + AI API server once (idempotent).
-/// Bind address can be overridden via `XRAY_DEBUG_ADDR` env var (default `127.0.0.1:19876`).
 pub fn start_debug_server() -> Option<tokio::task::JoinHandle<()>> {
     if SERVER_STARTED
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -75,7 +66,6 @@ mod tests {
         assert!(store.should_bypass("www.cloudflare.com"));
         assert!(!store.should_bypass("github.com"));
 
-        // Empty domain list with enabled=true bypasses everything
         store.set_bypass(true, Some(vec![]));
         assert!(store.should_bypass("github.com"));
 
@@ -109,7 +99,6 @@ mod tests {
         assert_eq!(sites[0].uplink_bytes, 1024);
         assert_eq!(sites[0].downlink_bytes, 4096);
 
-        // Verify page load burst aggregation & CDN companion domain grouping
         store.record_connect_start("www.youtube.com", "proxy", false, false, 120.0, None);
         store.record_ttfb("www.youtube.com", false, 320.0);
         store.record_connect_start("i.ytimg.com", "proxy", false, false, 140.0, None);

@@ -1,7 +1,3 @@
-//! Debug-only process resource monitor (CPU %, cumulative avg CPU %, peak CPU %,
-//! Kernel/User split, per-thread CPU attribution, and Memory MB).
-//! Compiled exclusively under `#[cfg(debug_assertions)]`.
-
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
@@ -187,8 +183,6 @@ impl ResourceMonitor {
         }
     }
 
-    /// Take a fresh 1-second process CPU + Memory sample (cheap `GetProcessTimes`),
-    /// and refresh per-thread CPU every 5 seconds so `CreateToolhelp32Snapshot` doesn't dominate CPU.
     pub fn sample(&self) -> ResourceSnapshot {
         let now = Instant::now();
         let (proc_k, proc_u) = read_process_cpu_100ns();
@@ -340,7 +334,6 @@ impl ResourceMonitor {
         snap
     }
 
-    /// Return the latest cached snapshot without triggering an extra mid-second OS snapshot.
     pub fn latest(&self) -> ResourceSnapshot {
         {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -373,12 +366,8 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-// ---------------- Windows Implementation ----------------
-
 #[cfg(target_os = "windows")]
 use xray_rs_window::{read_process_cpu_100ns, read_process_memory_mb, read_threads_cpu_100ns};
-
-// ---------------- Unix Fallback Implementation ----------------
 
 #[cfg(not(target_os = "windows"))]
 fn read_process_cpu_100ns() -> (u64, u64) {

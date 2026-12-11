@@ -1,7 +1,3 @@
-//! Debug-only direct kernel probe (bypasses proxy completely) to inspect
-//! normal traffic characteristics (DNS, TCP, TLS, HTTP, Keep-Alive reuse).
-//! Compiled exclusively under `#[cfg(debug_assertions)]`.
-
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -95,8 +91,6 @@ fn parse_target(raw: &str) -> (String, u16, bool, String) {
     (host, final_port, use_tls, final_path)
 }
 
-/// Perform a direct kernel (non-proxied) probe against `target` to observe
-/// normal traffic characteristics and HTTP Keep-Alive connection reuse.
 pub async fn run_direct_probe(target: &str) -> DirectProbeResult {
     let total_start = Instant::now();
     let (host, port, use_tls, path) = parse_target(target);
@@ -140,7 +134,6 @@ pub async fn run_direct_probe(target: &str) -> DirectProbeResult {
         return res;
     }
 
-    // 1. Direct OS Kernel DNS Lookup
     let dns_start = Instant::now();
     let addrs = match timeout(PROBE_TIMEOUT, lookup_host((host.as_str(), port))).await {
         Ok(Ok(iter)) => iter.collect::<Vec<_>>(),
@@ -170,7 +163,6 @@ pub async fn run_direct_probe(target: &str) -> DirectProbeResult {
     };
     res.remote_addr = Some(first_addr.to_string());
 
-    // 2. Direct OS Kernel TCP Connect (no proxy!)
     let tcp_start = Instant::now();
     let tcp_stream = match timeout(PROBE_TIMEOUT, TcpStream::connect(first_addr)).await {
         Ok(Ok(s)) => {
@@ -199,7 +191,6 @@ pub async fn run_direct_probe(target: &str) -> DirectProbeResult {
         path, host
     );
 
-    // 3. TLS handshake (if HTTPS) + HTTP/1.1 Keep-Alive reuse test
     if use_tls {
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -240,7 +231,6 @@ pub async fn run_direct_probe(target: &str) -> DirectProbeResult {
         };
         res.tls_handshake_ms = Some(round2(tls_start.elapsed().as_secs_f64() * 1000.0));
 
-        // Inspect negotiated TLS features
         {
             let (_io, conn) = tls_stream.get_ref();
             res.tls_version = conn.protocol_version().map(|v| format!("{:?}", v));
@@ -253,7 +243,6 @@ pub async fn run_direct_probe(target: &str) -> DirectProbeResult {
             res.peer_cert_count = conn.peer_certificates().map(|c| c.len()).unwrap_or(0);
         }
 
-        // First HTTP HEAD request
         let r1_start = Instant::now();
         if let Ok((status, server, conn_hdr)) = send_http_head(&mut tls_stream, req_bytes.as_bytes()).await {
             res.first_request_ms = round2(r1_start.elapsed().as_secs_f64() * 1000.0);
@@ -266,7 +255,6 @@ pub async fn run_direct_probe(target: &str) -> DirectProbeResult {
                 .map(|v| v.to_ascii_lowercase().contains("close"))
                 .unwrap_or(false);
 
-            // Second HTTP HEAD request on the SAME connection to verify Keep-Alive reuse!
             if !server_closed {
                 let r2_start = Instant::now();
                 if send_http_head(&mut tls_stream, req_bytes.as_bytes()).await.is_ok() {

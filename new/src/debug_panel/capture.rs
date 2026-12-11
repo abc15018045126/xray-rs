@@ -1,7 +1,3 @@
-//! Debug-only Wireshark-style packet capture, per-flow First-N packet size fingerprints,
-//! inter-arrival time (IAT ms), L7 info dissection, Hex/ASCII dump, and standard `.pcap` exporter.
-//! Compiled exclusively under `#[cfg(debug_assertions)]`.
-
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
@@ -218,8 +214,6 @@ impl PacketCaptureStore {
         self.seq_counter.store(0, Ordering::SeqCst);
     }
 
-    /// Record lightweight per-flow fingerprint + IAT (always active in debug),
-    /// and if full packet capture is enabled, also store packet dissection + Hex/PCAP bytes.
     #[allow(clippy::too_many_arguments)]
     pub fn record_chunk(
         &self,
@@ -238,7 +232,6 @@ impl PacketCaptureStore {
         let now_inst = Instant::now();
         let now_ms = now_epoch_ms();
 
-        // 1. Update lightweight per-flow record (First-N signed sizes + IAT ms + buckets)
         let iat_ms = {
             let mut flows = self.flows.write().unwrap_or_else(|e| e.into_inner());
             let is_new = !flows.contains_key(&conn_id);
@@ -300,7 +293,6 @@ impl PacketCaptureStore {
             iat
         };
 
-        // 2. If full Wireshark packet capture is enabled, store full packet + Hex + PCAP payload
         if !self.is_enabled() {
             return;
         }
@@ -337,7 +329,6 @@ impl PacketCaptureStore {
         guard.push_back(pkt);
     }
 
-    /// Return the First-N signed packet sizes for a given connection (if recorded).
     pub fn flow_snapshot(&self, conn_id: u64) -> Option<FlowRecord> {
         self.flows
             .read()
@@ -413,22 +404,20 @@ impl PacketCaptureStore {
             .collect()
     }
 
-    /// Export captured packets as a standard Wireshark `.pcap` file (LINKTYPE_RAW = 101, IPv4 + TCP).
     pub fn export_pcap(&self, host_filter: Option<&str>) -> Vec<u8> {
         let guard = self.packets.read().unwrap_or_else(|e| e.into_inner());
         let filter_lc = host_filter.map(|s| s.to_ascii_lowercase());
 
         let mut out = Vec::with_capacity(64 * 1024);
-        // PCAP Global Header (24 bytes, little-endian)
-        out.extend_from_slice(&0xa1b2c3d4u32.to_le_bytes()); // magic
-        out.extend_from_slice(&2u16.to_le_bytes()); // major version
-        out.extend_from_slice(&4u16.to_le_bytes()); // minor version
-        out.extend_from_slice(&0i32.to_le_bytes()); // thiszone
-        out.extend_from_slice(&0u32.to_le_bytes()); // sigfigs
-        out.extend_from_slice(&65535u32.to_le_bytes()); // snaplen
-        out.extend_from_slice(&101u32.to_le_bytes()); // LINKTYPE_RAW (Raw IPv4/IPv6)
 
-        // Maintain synthetic TCP sequence numbers per (conn_id, direction) so Wireshark can follow streams
+        out.extend_from_slice(&0xa1b2c3d4u32.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&65535u32.to_le_bytes());
+        out.extend_from_slice(&101u32.to_le_bytes());
+
         let mut seq_map: HashMap<(u64, u8), u32> = HashMap::new();
 
         for pkt in guard.iter() {
@@ -462,7 +451,6 @@ impl PacketCaptureStore {
             let incl_len = frame.len() as u32;
             let orig_len = (40 + pkt.length) as u32;
 
-            // PCAP Packet Record Header (16 bytes)
             out.extend_from_slice(&ts_sec.to_le_bytes());
             out.extend_from_slice(&ts_usec.to_le_bytes());
             out.extend_from_slice(&incl_len.to_le_bytes());

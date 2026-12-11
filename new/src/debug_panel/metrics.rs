@@ -1,6 +1,3 @@
-//! Debug-only per-website connection, reuse, latency, and traffic feature telemetry.
-//! Compiled exclusively under `#[cfg(debug_assertions)]`.
-
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::RwLock;
@@ -166,7 +163,6 @@ pub struct SiteCompare {
     pub delta_avg_ttfb_ms: f64,
 }
 
-/// Extracted traffic features from the initial client payload (normal/direct or proxied).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrafficFeatures {
     pub protocol: String,
@@ -192,7 +188,6 @@ pub struct TrafficFeatures {
     pub summary: String,
 }
 
-/// Inspect raw initial client bytes to extract normal traffic characteristics (TLS ClientHello or HTTP).
 pub fn inspect_initial_payload(buf: &[u8]) -> TrafficFeatures {
     if buf.is_empty() {
         return TrafficFeatures {
@@ -203,12 +198,10 @@ pub fn inspect_initial_payload(buf: &[u8]) -> TrafficFeatures {
         };
     }
 
-    // Check TLS ClientHello: ContentType = 0x16 (Handshake), HandshakeType = 0x01 (ClientHello)
     if buf.len() >= 43 && buf[0] == 0x16 && buf[5] == 0x01 {
         return parse_tls_client_hello(buf);
     }
 
-    // Check HTTP/1.x plaintext request
     if let Ok(text) = std::str::from_utf8(&buf[..buf.len().min(1024)]) {
         let first_line = text.lines().next().unwrap_or("");
         let http_methods = [
@@ -281,14 +274,12 @@ fn parse_tls_client_hello(buf: &[u8]) -> TrafficFeatures {
         ..Default::default()
     };
 
-    // Offset after: 5 (record hdr) + 4 (handshake hdr) + 2 (version) + 32 (random) = 43
     let mut pos = 43;
     if pos >= buf.len() {
         features.summary = format!("TLS {} ClientHello ({}B)", handshake_ver, buf.len());
         return features;
     }
 
-    // Session ID
     let sid_len = buf[pos] as usize;
     pos += 1 + sid_len;
     if pos + 2 > buf.len() {
@@ -296,7 +287,6 @@ fn parse_tls_client_hello(buf: &[u8]) -> TrafficFeatures {
         return features;
     }
 
-    // Cipher Suites
     let cs_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
     features.cipher_suite_count = Some(cs_len / 2);
     pos += 2 + cs_len;
@@ -305,7 +295,6 @@ fn parse_tls_client_hello(buf: &[u8]) -> TrafficFeatures {
         return features;
     }
 
-    // Compression methods
     let comp_len = buf[pos] as usize;
     pos += 1 + comp_len;
     if pos + 2 > buf.len() {
@@ -313,7 +302,6 @@ fn parse_tls_client_hello(buf: &[u8]) -> TrafficFeatures {
         return features;
     }
 
-    // Extensions
     let ext_total_len = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
     pos += 2;
     let ext_end = (pos + ext_total_len).min(buf.len());
@@ -331,7 +319,7 @@ fn parse_tls_client_hello(buf: &[u8]) -> TrafficFeatures {
         let data = &buf[pos..pos + ext_len];
 
         match ext_type {
-            // SNI (0x0000)
+
             0x0000 if data.len() >= 5 => {
                 let mut p = 2;
                 while p + 3 <= data.len() {
@@ -347,7 +335,7 @@ fn parse_tls_client_hello(buf: &[u8]) -> TrafficFeatures {
                     p += name_len;
                 }
             }
-            // ALPN (0x0010)
+
             0x0010 if data.len() >= 2 => {
                 let mut p = 2;
                 while p < data.len() {
@@ -359,7 +347,7 @@ fn parse_tls_client_hello(buf: &[u8]) -> TrafficFeatures {
                     p += l;
                 }
             }
-            // supported_versions (0x002b)
+
             0x002b if data.len() >= 3 => {
                 let list_len = data[0] as usize;
                 let mut p = 1;
@@ -561,9 +549,9 @@ impl SiteMetricsInner {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DirectBypassConfig {
-    /// When true, matching connections bypass proxy outbounds and go directly through the OS kernel.
+
     pub enabled: bool,
-    /// Optional domain filter. If empty and `enabled == true`, ALL traffic bypasses proxy directly.
+
     pub domains: Vec<String>,
 }
 
@@ -789,7 +777,6 @@ impl DebugMetricsStore {
             .should_bypass(host)
     }
 
-    /// Record a newly established (or reused) connection attempt.
     pub fn record_connect_start(
         &self,
         host: &str,
@@ -860,7 +847,6 @@ impl DebugMetricsStore {
         });
     }
 
-    /// Record a failed connection attempt.
     pub fn record_connect_failed(
         &self,
         host: &str,
@@ -899,7 +885,6 @@ impl DebugMetricsStore {
         });
     }
 
-    /// Record a connection reuse hit from a connection pool (e.g. PingoraStreamPool).
     pub fn record_pool_reuse(&self, host: &str, outbound: &str) {
         let host_key = normalize_host(host);
         let mut sites = self.sites.write().unwrap_or_else(|e| e.into_inner());
@@ -911,7 +896,6 @@ impl DebugMetricsStore {
         entry.last_seen_ms = now_epoch_ms();
     }
 
-    /// Record time-to-first-byte (TTFB ms) from server for a connection.
     pub fn record_ttfb(&self, host: &str, bypassed: bool, ttfb_ms: f64) {
         let host_key = normalize_host(host);
         let mut sites = self.sites.write().unwrap_or_else(|e| e.into_inner());
@@ -931,7 +915,6 @@ impl DebugMetricsStore {
         self.update_page_load_ttfb(&host_key, ttfb_ms, now_epoch_ms());
     }
 
-    /// Record connection completion, transferred bytes, duration, and optional flow fingerprint.
     pub fn record_connect_end(
         &self,
         host: &str,
@@ -968,7 +951,6 @@ impl DebugMetricsStore {
         self.update_page_load_end(&host_key, downlink, now_epoch_ms());
     }
 
-    /// Direct vs Proxy A/B comparison across sites (prioritizing sites that have BOTH direct & proxy data).
     pub fn compare(&self, host_filter: Option<&str>) -> Vec<SiteCompare> {
         let sites = self.sites.read().unwrap_or_else(|e| e.into_inner());
         let filter_lc = host_filter.map(|s| s.to_ascii_lowercase());
@@ -991,7 +973,7 @@ impl DebugMetricsStore {
     }
 
     pub fn record_probe(&self, probe: DirectProbeResult) {
-        // Also reflect the probe in site metrics so the site table shows the tested host
+
         {
             let host_key = normalize_host(&probe.host);
             let mut sites = self.sites.write().unwrap_or_else(|e| e.into_inner());
@@ -1078,7 +1060,7 @@ impl DebugMetricsStore {
             })
             .map(|s| s.to_public())
             .collect();
-        // Sort by total connections descending, then last_seen descending
+
         list.sort_by(|a, b| {
             (b.established + b.reused)
                 .cmp(&(a.established + a.reused))
@@ -1455,14 +1437,14 @@ impl DebugMetricsStore {
 
 pub fn normalize_host(raw: &str) -> String {
     let trimmed = raw.trim();
-    // Strip scheme if any
+
     let no_scheme = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
         .unwrap_or(trimmed);
-    // Strip path
+
     let host_port = no_scheme.split('/').next().unwrap_or(no_scheme);
-    // Strip port for IPv4 / domain (keep IPv6 brackets cleanly)
+
     if host_port.starts_with('[') {
         host_port
             .split(']')
@@ -1486,7 +1468,7 @@ pub fn root_site(host: &str) -> String {
     if h.parse::<std::net::IpAddr>().is_ok() {
         return h;
     }
-    // Group well-known CDN companion domains under their main website
+
     if h.ends_with(".ytimg.com")
         || h == "ytimg.com"
         || h.ends_with(".googlevideo.com")

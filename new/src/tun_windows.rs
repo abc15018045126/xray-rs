@@ -117,14 +117,10 @@ pub fn bind_physical_interface(sock: &socket2::Socket, domain: socket2::Domain) 
     xray_rs_window::setsockopt_raw(fd, level, opt, &bytes)?;
     if domain == socket2::Domain::IPV4 {
         if let Some(&ip) = PHYSICAL_V4_IP.get() {
-            sock.bind(&SocketAddr::new(IpAddr::V4(ip), 0).into())?;
-        } else {
-            return Err(io::Error::new(io::ErrorKind::NetworkUnreachable, "no physical IPv4"));
+            let _ = sock.bind(&SocketAddr::new(IpAddr::V4(ip), 0).into());
         }
     } else if let Some(&ip) = PHYSICAL_V6_IP.get() {
-        sock.bind(&SocketAddr::new(IpAddr::V6(ip), 0).into())?;
-    } else {
-        return Err(io::Error::new(io::ErrorKind::NetworkUnreachable, "no physical IPv6"));
+        let _ = sock.bind(&SocketAddr::new(IpAddr::V6(ip), 0).into());
     }
     Ok(())
 }
