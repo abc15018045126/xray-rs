@@ -1075,19 +1075,76 @@ fn is_direct_host(host: &str) -> bool {
 }
 
 #[cfg(not(debug_assertions))]
-async fn bridge<L, R>(mut local: L, mut remote: R, label: &str, _connect_ms: f64)
+const CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+#[cfg(not(debug_assertions))]
+const UPLINK_ONLY_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(not(debug_assertions))]
+const DOWNLINK_ONLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(not(debug_assertions))]
+async fn bridge<L, R>(local: L, remote: R, label: &str, _connect_ms: f64)
 where
     L: AsyncRead + AsyncWrite + Unpin,
     R: AsyncRead + AsyncWrite + Unpin,
 {
-    match tokio::io::copy_bidirectional_with_sizes(&mut local, &mut remote, 32 * 1024, 32 * 1024).await {
-        Ok((up, down)) => {
-            TRAFFIC_UP.fetch_add(up, Ordering::Relaxed);
-            TRAFFIC_DOWN.fetch_add(down, Ordering::Relaxed);
-            log_line(format!("[{label}] closed up={up}B down={down}B"));
+    let (mut lr, mut lw) = tokio::io::split(local);
+    let (mut rr, mut rw) = tokio::io::split(remote);
+    let (mut up, mut down) = (0u64, 0u64);
+    let mut up_buf = vec![0u8; 32 * 1024];
+    let mut down_buf = vec![0u8; 32 * 1024];
+    let (mut up_done, mut down_done) = (false, false);
+
+    loop {
+        if up_done && down_done {
+            break;
         }
-        Err(e) => log_line(format!("[{label}] bridge err: {e}")),
+        let wait = if up_done {
+            DOWNLINK_ONLY_TIMEOUT
+        } else if down_done {
+            UPLINK_ONLY_TIMEOUT
+        } else {
+            CONN_IDLE_TIMEOUT
+        };
+        let step = tokio::time::timeout(wait, async {
+            tokio::select! {
+                res = lr.read(&mut up_buf), if !up_done => match res {
+                    Ok(0) | Err(_) => {
+                        let _ = rw.shutdown().await;
+                        up_done = true;
+                        true
+                    }
+                    Ok(n) => {
+                        if rw.write_all(&up_buf[..n]).await.is_err() {
+                            return false;
+                        }
+                        up += n as u64;
+                        true
+                    }
+                },
+                res = rr.read(&mut down_buf), if !down_done => match res {
+                    Ok(0) | Err(_) => {
+                        let _ = lw.shutdown().await;
+                        down_done = true;
+                        true
+                    }
+                    Ok(n) => {
+                        if lw.write_all(&down_buf[..n]).await.is_err() {
+                            return false;
+                        }
+                        down += n as u64;
+                        true
+                    }
+                },
+            }
+        })
+        .await;
+        if !matches!(step, Ok(true)) {
+            break;
+        }
     }
+    TRAFFIC_UP.fetch_add(up, Ordering::Relaxed);
+    TRAFFIC_DOWN.fetch_add(down, Ordering::Relaxed);
+    log_line(format!("[{label}] closed up={up}B down={down}B"));
 }
 
 #[cfg(debug_assertions)]
@@ -1635,10 +1692,13 @@ fn spawn_ws_pump(
                     }
                     Err(_) => break,
                 },
-                Some(payload) = pong_rx.recv() => {
-                    if ws_sink.send(Message::Pong(payload)).await.is_err() {
-                        break;
+                msg = pong_rx.recv() => match msg {
+                    Some(payload) => {
+                        if ws_sink.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
                     }
+                    None => break,
                 }
             }
         }
