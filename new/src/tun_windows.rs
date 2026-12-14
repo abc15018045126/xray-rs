@@ -24,10 +24,6 @@ const TCP_BUF_SIZE: usize = 512 * 1024;
 #[cfg(windows)]
 static PHYSICAL_IFACE_INDEX: AtomicU32 = AtomicU32::new(0);
 static PHYSICAL_IPV6_ONLY: AtomicBool = AtomicBool::new(false);
-#[cfg(windows)]
-static PHYSICAL_V4_IP: std::sync::OnceLock<Ipv4Addr> = std::sync::OnceLock::new();
-#[cfg(windows)]
-static PHYSICAL_V6_IP: std::sync::OnceLock<Ipv6Addr> = std::sync::OnceLock::new();
 #[cfg(unix)]
 type ProtectFn = Arc<dyn Fn(i32) -> bool + Send + Sync>;
 #[cfg(unix)]
@@ -43,12 +39,9 @@ pub fn is_ipv6_only() -> bool {
 }
 
 #[cfg(windows)]
-pub fn init_physical_interface() {
+fn detect_physical_interface() -> Option<(u32, String, Option<Ipv4Addr>, Option<Ipv6Addr>)> {
     use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
-    let Ok(ifaces) = NetworkInterface::show() else {
-        println!("WARNING: Could not find physical interface index");
-        return;
-    };
+    let ifaces = NetworkInterface::show().ok()?;
     let tun_name_lower = crate::config::global().tun_name.to_ascii_lowercase();
     let mut candidates: Vec<(u32, String, Option<Ipv4Addr>, Option<Ipv6Addr>)> = ifaces
         .into_iter()
@@ -80,14 +73,13 @@ pub fn init_physical_interface() {
         .collect();
     let pref = ["Ethernet", "以太网", "Wi-Fi", "WLAN"];
     candidates.sort_by_key(|(_, name, _, _)| pref.iter().position(|k| name.contains(k)).unwrap_or(usize::MAX));
-    if let Some((idx, name, v4, v6)) = candidates.into_iter().next() {
+    candidates.into_iter().next()
+}
+
+#[cfg(windows)]
+pub fn init_physical_interface() {
+    if let Some((idx, name, v4, v6)) = detect_physical_interface() {
         PHYSICAL_IFACE_INDEX.store(idx, Ordering::Relaxed);
-        if let Some(ip) = v4 {
-            let _ = PHYSICAL_V4_IP.set(ip);
-        }
-        if let Some(ip) = v6 {
-            let _ = PHYSICAL_V6_IP.set(ip);
-        }
         let v6_only = v4.is_none() && v6.is_some();
         PHYSICAL_IPV6_ONLY.store(v6_only, Ordering::Relaxed);
         crate::log_line(format!(
@@ -104,7 +96,18 @@ pub fn init_physical_interface() {}
 #[cfg(windows)]
 pub fn bind_physical_interface(sock: &socket2::Socket, domain: socket2::Domain) -> io::Result<()> {
     use std::os::windows::io::AsRawSocket;
-    let idx = PHYSICAL_IFACE_INDEX.load(Ordering::Relaxed);
+    let idx = if let Some((new_idx, name, v4, v6)) = detect_physical_interface() {
+        let prev = PHYSICAL_IFACE_INDEX.swap(new_idx, Ordering::Relaxed);
+        PHYSICAL_IPV6_ONLY.store(v4.is_none() && v6.is_some(), Ordering::Relaxed);
+        if prev != 0 && prev != new_idx {
+            crate::log_line(format!(
+                "TUN: Physical Interface Index switched {prev} -> {new_idx} ({name}) v4={v4:?} v6={v6:?}"
+            ));
+        }
+        new_idx
+    } else {
+        PHYSICAL_IFACE_INDEX.load(Ordering::Relaxed)
+    };
     if idx == 0 {
         return Ok(());
     }
@@ -115,13 +118,6 @@ pub fn bind_physical_interface(sock: &socket2::Socket, domain: socket2::Domain) 
         (41i32, 31i32, idx.to_ne_bytes())
     };
     xray_rs_window::setsockopt_raw(fd, level, opt, &bytes)?;
-    if domain == socket2::Domain::IPV4 {
-        if let Some(&ip) = PHYSICAL_V4_IP.get() {
-            let _ = sock.bind(&SocketAddr::new(IpAddr::V4(ip), 0).into());
-        }
-    } else if let Some(&ip) = PHYSICAL_V6_IP.get() {
-        let _ = sock.bind(&SocketAddr::new(IpAddr::V6(ip), 0).into());
-    }
     Ok(())
 }
 
@@ -130,8 +126,9 @@ pub fn bind_physical_interface(sock: &socket2::Socket, _domain: socket2::Domain)
     use std::os::fd::AsRawFd;
     if let Ok(guard) = ANDROID_PROTECT.read()
         && let Some(ref f) = *guard
+        && !f(sock.as_raw_fd())
     {
-        let _ = f(sock.as_raw_fd());
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "android protect(fd) failed"));
     }
     Ok(())
 }
@@ -199,8 +196,10 @@ pub async fn start_tun() -> io::Result<TunHandle> {
         .parse()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid IPv4 TUN gateway"))?;
     xray_rs_window::add_unicast_ip_address(idx, gw)?;
-    if let Ok(gw_v6) = cfg.tun_gateway_v6.parse::<ipnet::IpNet>() {
-        let _ = xray_rs_window::add_unicast_ip_address(idx, gw_v6);
+    if let Ok(gw_v6) = cfg.tun_gateway_v6.parse::<ipnet::IpNet>()
+        && let Err(e) = xray_rs_window::add_unicast_ip_address(idx, gw_v6)
+    {
+        crate::log_line(format!("TUN IPv6 addr {gw_v6} via idx={idx} FAILED: {e}"));
     }
 
     let next_hop_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
@@ -220,42 +219,18 @@ pub async fn start_tun() -> io::Result<TunHandle> {
         }
     }
 
-    let _ = std::process::Command::new("netsh")
-        .args(["interface", "ipv4", "set", "interface", tun_name, "weakhostsend=disabled"])
-        .output();
-    let _ = std::process::Command::new("netsh")
-        .args(["interface", "ipv6", "set", "interface", tun_name, "weakhostsend=disabled"])
-        .output();
-    let _ = std::process::Command::new("netsh")
-        .args(["interface", "ip", "set", "dns", &format!("name={tun_name}"), "static", "8.8.8.8", "validate=no"])
-        .output();
-    let _ = std::process::Command::new("netsh")
-        .args(["interface", "ip", "add", "dns", &format!("name={tun_name}"), "8.8.4.4", "index=2", "validate=no"])
-        .output();
-    let _ = std::process::Command::new("netsh")
-        .args([
-            "interface",
-            "ipv6",
-            "set",
-            "dns",
-            &format!("name={tun_name}"),
-            "static",
-            "2001:4860:4860::8888",
-            "validate=no",
-        ])
-        .output();
-    let _ = std::process::Command::new("netsh")
-        .args([
-            "interface",
-            "ipv6",
-            "add",
-            "dns",
-            &format!("name={tun_name}"),
-            "2001:4860:4860::8844",
-            "index=2",
-            "validate=no",
-        ])
-        .output();
+    let run_netsh = |args: &[&str]| match std::process::Command::new("netsh").args(args).output() {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => crate::log_line(format!("TUN netsh {:?} FAILED: status={}", args, out.status)),
+        Err(e) => crate::log_line(format!("TUN netsh {:?} FAILED: {e}", args)),
+    };
+    let name_arg = format!("name={tun_name}");
+    run_netsh(&["interface", "ipv4", "set", "interface", tun_name, "weakhostsend=disabled"]);
+    run_netsh(&["interface", "ipv6", "set", "interface", tun_name, "weakhostsend=disabled"]);
+    run_netsh(&["interface", "ip", "set", "dns", &name_arg, "static", "8.8.8.8", "validate=no"]);
+    run_netsh(&["interface", "ip", "add", "dns", &name_arg, "8.8.4.4", "index=2", "validate=no"]);
+    run_netsh(&["interface", "ipv6", "set", "dns", &name_arg, "static", "2001:4860:4860::8888", "validate=no"]);
+    run_netsh(&["interface", "ipv6", "add", "dns", &name_arg, "2001:4860:4860::8844", "index=2", "validate=no"]);
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_notify = Arc::new(Notify::new());
