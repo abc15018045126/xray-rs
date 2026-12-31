@@ -23,7 +23,7 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 
 fn close_ws_gracefully(mut ws: RawWs) {
     tokio::spawn(async move {
-        let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(None)).await;
+        let _ = pingora_timeout::timeout(Duration::from_secs(2), ws.close(None)).await;
     });
 }
 

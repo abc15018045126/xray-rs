@@ -1,3 +1,5 @@
+use ipnet::{Ipv4Net, Ipv6Net};
+use prost::Message;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -101,7 +103,76 @@ impl Router {
             loaded_ips: RwLock::new(HashSet::new()),
         };
         r.init_builtin();
+        r.preload_configured_tags();
         r
+    }
+
+    fn preload_configured_tags(&self) {
+        use crate::config::{DomainMatcher, IpMatcher};
+        let cfg = crate::config::global();
+        let mut site_tags = HashSet::new();
+        let mut ip_tags = HashSet::new();
+        if cfg.routing_rules.is_empty() {
+            site_tags.insert("private".to_string());
+            site_tags.insert("cn".to_string());
+            ip_tags.insert("private".to_string());
+            ip_tags.insert("cn".to_string());
+        } else {
+            for rule in &cfg.routing_rules {
+                for d in &rule.domains {
+                    if let DomainMatcher::Geosite(tag) = d {
+                        site_tags.insert(tag.clone());
+                    }
+                }
+                for i in &rule.ips {
+                    if let IpMatcher::Geoip { tag, .. } = i {
+                        ip_tags.insert(tag.clone());
+                    }
+                }
+            }
+        }
+        if let Some(ref path) = self.geosite_path
+            && !site_tags.is_empty()
+        {
+            let loaded = load_geosite_groups(path, &site_tags);
+            if let Ok(mut ls) = self.loaded_sites.write() {
+                for t in &site_tags {
+                    ls.insert(t.clone());
+                }
+            }
+            if let Ok(mut map) = self.sites.write() {
+                for (tag, idx) in loaded {
+                    crate::log_line(format!(
+                        "[ROUTE] geosite:{tag} preloaded (full={}, domain={}, substr={}, regex={})",
+                        idx.full.len(),
+                        idx.domain.len(),
+                        idx.substr.len(),
+                        idx.regex.len()
+                    ));
+                    map.insert(tag, idx);
+                }
+            }
+        }
+        if let Some(ref path) = self.geoip_path
+            && !ip_tags.is_empty()
+        {
+            let loaded = load_geoip_groups(path, &ip_tags);
+            if let Ok(mut li) = self.loaded_ips.write() {
+                for t in &ip_tags {
+                    li.insert(t.clone());
+                }
+            }
+            if let Ok(mut map) = self.ips.write() {
+                for (tag, idx) in loaded {
+                    crate::log_line(format!(
+                        "[ROUTE] geoip:{tag} preloaded (v4={}, v6={})",
+                        idx.v4.len(),
+                        idx.v6.len()
+                    ));
+                    map.insert(tag, idx);
+                }
+            }
+        }
     }
 
     fn init_builtin(&self) {
@@ -149,7 +220,7 @@ impl Router {
             .filter(|d| !d.is_empty());
 
         if let Some(ref d) = lower_domain
-            && *d == cfg.server_addr.to_ascii_lowercase()
+            && d.eq_ignore_ascii_case(&cfg.server_addr)
         {
             return RouteAction::Direct;
         }
@@ -185,10 +256,15 @@ impl Router {
                 let Some(ref d) = lower_domain else { continue; };
                 let matched = rule.domains.iter().any(|m| match m {
                     DomainMatcher::Geosite(tag) => self.match_geosite(tag, d),
-                    DomainMatcher::Domain(dom) => d == dom || d.ends_with(&format!(".{dom}")),
+                    DomainMatcher::Domain(dom) => {
+                        d == dom
+                            || (d.len() > dom.len()
+                                && d.ends_with(dom.as_str())
+                                && d.as_bytes()[d.len() - dom.len() - 1] == b'.')
+                    }
                     DomainMatcher::Full(full) => d == full,
                     DomainMatcher::Substr(sub) => d.contains(sub.as_str()),
-                    DomainMatcher::Regexp(pat) => Regex::new(pat).map(|re| re.is_match(d)).unwrap_or(false),
+                    DomainMatcher::Regexp(re) => re.is_match(d),
                 });
                 if !matched {
                     continue;
@@ -343,198 +419,128 @@ fn find_asset(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
-    let (mut val, mut shift) = (0u64, 0u32);
-    while *pos < buf.len() && shift < 64 {
-        let b = buf[*pos];
-        *pos += 1;
-        val |= ((b & 0x7f) as u64) << shift;
-        if (b & 0x80) == 0 {
-            return Some(val);
-        }
-        shift += 7;
-    }
-    None
+#[derive(Message)]
+struct PbDomain {
+    #[prost(int32, tag = "1")]
+    kind: i32,
+    #[prost(string, tag = "2")]
+    value: String,
 }
 
-fn read_bytes<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
-    let len = read_varint(buf, pos)? as usize;
-    if *pos + len > buf.len() {
-        return None;
-    }
-    let slice = &buf[*pos..*pos + len];
-    *pos += len;
-    Some(slice)
+#[derive(Message)]
+struct PbGeoSite {
+    #[prost(string, tag = "1")]
+    country_code: String,
+    #[prost(message, repeated, tag = "2")]
+    domain: Vec<PbDomain>,
 }
 
-fn skip_field(buf: &[u8], pos: &mut usize, wire: u64) -> Option<()> {
-    match wire {
-        0 => {
-            read_varint(buf, pos)?;
-            Some(())
-        }
-        1 => (*pos + 8 <= buf.len()).then(|| *pos += 8),
-        2 => {
-            read_bytes(buf, pos)?;
-            Some(())
-        }
-        5 => (*pos + 4 <= buf.len()).then(|| *pos += 4),
-        _ => None,
-    }
+#[derive(Message)]
+struct PbGeoSiteList {
+    #[prost(message, repeated, tag = "1")]
+    entry: Vec<PbGeoSite>,
 }
 
-fn load_geosite_group(path: &Path, target: &str) -> Option<GeoSiteIndex> {
-    let data = std::fs::read(path).ok()?;
-    let target_upper = target.to_ascii_uppercase();
-    let mut pos = 0;
-    while pos < data.len() {
-        let tag = read_varint(&data, &mut pos)?;
-        let (field, wire) = (tag >> 3, tag & 7);
-        if field == 1 && wire == 2 {
-            let entry = read_bytes(&data, &mut pos)?;
-            if let Some(idx) = parse_geosite_entry(entry, &target_upper) {
-                return Some(idx);
-            }
-        } else {
-            skip_field(&data, &mut pos, wire)?;
-        }
-    }
-    None
+#[derive(Message)]
+struct PbCidr {
+    #[prost(bytes = "vec", tag = "1")]
+    ip: Vec<u8>,
+    #[prost(uint32, tag = "2")]
+    prefix: u32,
 }
 
-fn parse_geosite_entry(buf: &[u8], target_upper: &str) -> Option<GeoSiteIndex> {
-    let mut pos = 0;
-    let mut code: Option<&str> = None;
-    let mut domains: Vec<&[u8]> = Vec::new();
-    while pos < buf.len() {
-        let tag = read_varint(buf, &mut pos)?;
-        let (field, wire) = (tag >> 3, tag & 7);
-        match (field, wire) {
-            (1, 2) => {
-                let s = std::str::from_utf8(read_bytes(buf, &mut pos)?).ok()?;
-                if !s.eq_ignore_ascii_case(target_upper) {
-                    return None;
-                }
-                code = Some(s);
-            }
-            (2, 2) => domains.push(read_bytes(buf, &mut pos)?),
-            _ => skip_field(buf, &mut pos, wire)?,
-        }
-    }
-    code?;
+#[derive(Message)]
+struct PbGeoIp {
+    #[prost(string, tag = "1")]
+    country_code: String,
+    #[prost(message, repeated, tag = "2")]
+    cidr: Vec<PbCidr>,
+}
+
+#[derive(Message)]
+struct PbGeoIpList {
+    #[prost(message, repeated, tag = "1")]
+    entry: Vec<PbGeoIp>,
+}
+
+fn build_geosite_index(site: PbGeoSite) -> GeoSiteIndex {
     let mut idx = GeoSiteIndex::default();
-    for d in domains {
-        let mut p = 0;
-        let (mut kind, mut val) = (0u64, "");
-        while p < d.len() {
-            let Some(t) = read_varint(d, &mut p) else { break; };
-            match (t >> 3, t & 7) {
-                (1, 0) => kind = read_varint(d, &mut p).unwrap_or(0),
-                (2, 2) => {
-                    if let Some(b) = read_bytes(d, &mut p)
-                        && let Ok(s) = std::str::from_utf8(b)
-                    {
-                        val = s;
-                    }
-                }
-                (_, w) => {
-                    if skip_field(d, &mut p, w).is_none() {
-                        break;
-                    }
-                }
-            }
-        }
-        if val.is_empty() {
+    for d in site.domain {
+        if d.value.is_empty() {
             continue;
         }
-        match kind {
-            0 => idx.substr.push(val.to_ascii_lowercase()),
+        match d.kind {
+            0 => idx.substr.push(d.value.to_ascii_lowercase()),
             1 => {
-                if let Ok(re) = Regex::new(val) {
+                if let Ok(re) = Regex::new(&d.value) {
                     idx.regex.push(re);
                 }
             }
             2 => {
-                idx.domain.insert(val.to_ascii_lowercase());
+                idx.domain.insert(d.value.to_ascii_lowercase());
             }
             3 => {
-                idx.full.insert(val.to_ascii_lowercase());
+                idx.full.insert(d.value.to_ascii_lowercase());
             }
             _ => {}
         }
     }
-    Some(idx)
+    idx
 }
 
-fn load_geoip_group(path: &Path, target: &str) -> Option<GeoIpIndex> {
-    let data = std::fs::read(path).ok()?;
-    let target_upper = target.to_ascii_uppercase();
-    let mut pos = 0;
-    while pos < data.len() {
-        let tag = read_varint(&data, &mut pos)?;
-        let (field, wire) = (tag >> 3, tag & 7);
-        if field == 1 && wire == 2 {
-            let entry = read_bytes(&data, &mut pos)?;
-            if let Some(idx) = parse_geoip_entry(entry, &target_upper) {
-                return Some(idx);
+fn load_geosite_groups(path: &Path, targets: &HashSet<String>) -> HashMap<String, GeoSiteIndex> {
+    let mut out = HashMap::new();
+    let Ok(data) = std::fs::read(path) else { return out; };
+    let Ok(list) = PbGeoSiteList::decode(data.as_slice()) else { return out; };
+    for site in list.entry {
+        if let Some(tag) = targets.iter().find(|t| site.country_code.eq_ignore_ascii_case(t)) {
+            out.insert(tag.clone(), build_geosite_index(site));
+            if out.len() == targets.len() {
+                break;
             }
-        } else {
-            skip_field(&data, &mut pos, wire)?;
         }
     }
-    None
+    out
 }
 
-fn parse_geoip_entry(buf: &[u8], target_upper: &str) -> Option<GeoIpIndex> {
-    let mut pos = 0;
-    let mut matched = false;
-    let mut cidrs: Vec<&[u8]> = Vec::new();
-    while pos < buf.len() {
-        let tag = read_varint(buf, &mut pos)?;
-        let (field, wire) = (tag >> 3, tag & 7);
-        match (field, wire) {
-            (1, 2) => {
-                let s = std::str::from_utf8(read_bytes(buf, &mut pos)?).ok()?;
-                if !s.eq_ignore_ascii_case(target_upper) {
-                    return None;
-                }
-                matched = true;
-            }
-            (2, 2) => cidrs.push(read_bytes(buf, &mut pos)?),
-            _ => skip_field(buf, &mut pos, wire)?,
-        }
-    }
-    if !matched {
-        return None;
-    }
+fn load_geosite_group(path: &Path, target: &str) -> Option<GeoSiteIndex> {
+    let mut set = HashSet::with_capacity(1);
+    set.insert(target.to_string());
+    load_geosite_groups(path, &set).remove(target)
+}
+
+fn build_geoip_index(group: PbGeoIp) -> GeoIpIndex {
     let mut idx = GeoIpIndex::default();
-    for c in cidrs {
-        let mut p = 0;
-        let (mut ip_bytes, mut prefix) = (&[][..], 0u32);
-        while p < c.len() {
-            let Some(t) = read_varint(c, &mut p) else { break; };
-            match (t >> 3, t & 7) {
-                (1, 2) => {
-                    if let Some(b) = read_bytes(c, &mut p) {
-                        ip_bytes = b;
-                    }
-                }
-                (2, 0) => prefix = read_varint(c, &mut p).unwrap_or(0) as u32,
-                (_, w) => {
-                    if skip_field(c, &mut p, w).is_none() {
-                        break;
-                    }
-                }
-            }
-        }
-        if ip_bytes.len() == 4 {
-            idx.v4.push(cidr_v4(ip_bytes.try_into().unwrap(), prefix));
-        } else if ip_bytes.len() == 16 {
-            idx.v6.push(cidr_v6(ip_bytes.try_into().unwrap(), prefix));
+    for c in group.cidr {
+        if let Ok(b) = <[u8; 4]>::try_from(c.ip.as_slice()) {
+            idx.v4.push(cidr_v4(b, c.prefix));
+        } else if let Ok(b) = <[u8; 16]>::try_from(c.ip.as_slice()) {
+            idx.v6.push(cidr_v6(b, c.prefix));
         }
     }
     idx.finalize();
-    Some(idx)
+    idx
+}
+
+fn load_geoip_groups(path: &Path, targets: &HashSet<String>) -> HashMap<String, GeoIpIndex> {
+    let mut out = HashMap::new();
+    let Ok(data) = std::fs::read(path) else { return out; };
+    let Ok(list) = PbGeoIpList::decode(data.as_slice()) else { return out; };
+    for group in list.entry {
+        if let Some(tag) = targets.iter().find(|t| group.country_code.eq_ignore_ascii_case(t)) {
+            out.insert(tag.clone(), build_geoip_index(group));
+            if out.len() == targets.len() {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn load_geoip_group(path: &Path, target: &str) -> Option<GeoIpIndex> {
+    let mut set = HashSet::with_capacity(1);
+    set.insert(target.to_string());
+    load_geoip_groups(path, &set).remove(target)
 }
 
 macro_rules! impl_merge {
@@ -564,27 +570,33 @@ impl_merge!(merge_u32, u32);
 impl_merge!(merge_u128, u128);
 
 fn cidr_v4(ip: [u8; 4], prefix: u32) -> (u32, u32) {
-    let addr = u32::from_be_bytes(ip);
-    if prefix == 0 {
-        return (0, u32::MAX);
-    }
-    if prefix >= 32 {
-        return (addr, addr);
-    }
-    let mask = !((1u32 << (32 - prefix)) - 1);
-    let start = addr & mask;
-    (start, start | !mask)
+    let net = Ipv4Net::new(Ipv4Addr::from(ip), prefix.min(32) as u8).expect("valid v4 prefix");
+    (u32::from(net.network()), u32::from(net.broadcast()))
 }
 
 fn cidr_v6(ip: [u8; 16], prefix: u32) -> (u128, u128) {
-    let addr = u128::from_be_bytes(ip);
-    if prefix == 0 {
-        return (0, u128::MAX);
+    let net = Ipv6Net::new(Ipv6Addr::from(ip), prefix.min(128) as u8).expect("valid v6 prefix");
+    (u128::from(net.network()), u128::from(net.broadcast()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prost_geoip_and_cidr_decode() {
+        let list = PbGeoIpList {
+            entry: vec![PbGeoIp {
+                country_code: "CN".into(),
+                cidr: vec![
+                    PbCidr { ip: vec![1, 2, 3, 4], prefix: 24 },
+                    PbCidr { ip: Ipv6Addr::LOCALHOST.octets().to_vec(), prefix: 128 },
+                ],
+            }],
+        };
+        let encoded = list.encode_to_vec();
+        let decoded = PbGeoIpList::decode(encoded.as_slice()).unwrap();
+        assert_eq!(decoded.entry[0].country_code, "CN");
+        assert_eq!(cidr_v4([1, 2, 3, 4], 24), (u32::from(Ipv4Addr::new(1, 2, 3, 0)), u32::from(Ipv4Addr::new(1, 2, 3, 255))));
     }
-    if prefix >= 128 {
-        return (addr, addr);
-    }
-    let mask = !((1u128 << (128 - prefix)) - 1);
-    let start = addr & mask;
-    (start, start | !mask)
 }

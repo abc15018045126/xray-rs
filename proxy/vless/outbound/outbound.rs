@@ -343,7 +343,7 @@ impl Client {
             });
             return Ok(Box::pin(DelayDialConn::new(dial_fn, self.dial_params.ws_ed)));
         }
-        if self.testpre > 0 {
+        if self.testpre > 0 && session.destination.network == Network::Tcp {
             let pre_pool = self.init_pre_conns();
             pre_pool.touch_activity();
             if let Some(conn) = pre_pool.pool.get(pre_pool.key) {

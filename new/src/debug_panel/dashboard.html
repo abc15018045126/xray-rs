@@ -322,6 +322,36 @@
 
       <div class="card">
         <div class="card-title">
+          <span>Mesh 内网组网 (直连 / CF 中转延迟)</span>
+          <div class="row" style="gap:6px;">
+            <button id="meshModeAuto" class="btn-primary" style="padding:3px 8px;font-size:11px;" onclick="setMeshMode('auto')">自适应</button>
+            <button id="meshModeDirect" class="btn-ghost" style="padding:3px 8px;font-size:11px;" onclick="setMeshMode('direct')">强制直连</button>
+            <button id="meshModeCf" class="btn-ghost" style="padding:3px 8px;font-size:11px;" onclick="setMeshMode('cf')">强制 CF</button>
+            <span id="meshHubBadge" class="badge badge-ghost">Hub 离线</span>
+          </div>
+        </div>
+        <div id="meshSelfInfo" class="mono" style="color:#94a3b8;font-size:12px;margin-bottom:8px;">-</div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>节点</th>
+                <th>VIP</th>
+                <th>当前路径</th>
+                <th>直连延迟</th>
+                <th>CF 中转延迟</th>
+                <th>状态详情</th>
+              </tr>
+            </thead>
+            <tbody id="meshPeersBody">
+              <tr><td colspan="6" style="color:#64748b;text-align:center;">暂无其他在线组网节点</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
           <span id="sitesTitle">各网站连接数 / 复用数 / 耗时 / 流量特征 (0)</span>
           <input id="hostFilter" placeholder="按域名过滤..." style="width:220px;" oninput="renderSites()" />
         </div>
@@ -1172,7 +1202,66 @@
       document.getElementById('capStats').textContent =
         `方向: C->S ${c.c2s_packets || 0} | S->C ${c.s2c_packets || 0} | 平均包长: ${(c.avg_packet_bytes || 0).toFixed(1)} B | 包长分布: <100B(${sb.tiny_lt_100 || 0}) · 100-512B(${sb.small_100_512 || 0}) · 512-1400B(${sb.medium_512_1400 || 0}) · >1400B(${sb.large_gt_1400 || 0})`;
 
+      const m = d.mesh || {};
+      const mMode = m.route_mode || 'auto';
+      const bAuto = document.getElementById('meshModeAuto');
+      const bDir = document.getElementById('meshModeDirect');
+      const bCf = document.getElementById('meshModeCf');
+      if (bAuto && bDir && bCf) {
+        bAuto.className = mMode === 'auto' ? 'btn-primary' : 'btn-ghost';
+        bDir.className = mMode === 'direct' ? 'btn-success' : 'btn-ghost';
+        bCf.className = mMode === 'cf' ? 'btn-warn' : 'btn-ghost';
+      }
+      const mBadge = document.getElementById('meshHubBadge');
+      if (mBadge) {
+        if (m.hub_connected) {
+          mBadge.className = 'badge badge-ok';
+          mBadge.textContent = m.hub_rtt_ms != null ? `Hub 已连接 · CF ${Number(m.hub_rtt_ms).toFixed(1)} ms` : 'Hub 已连接';
+        } else {
+          mBadge.className = 'badge badge-ghost';
+          mBadge.textContent = 'Hub 离线';
+        }
+      }
+      const mSelf = document.getElementById('meshSelfInfo');
+      if (mSelf) {
+        mSelf.textContent = `本机: ${m.name || '-'} · VIP ${m.vip || '-'} · 端口 ${m.listen_port || '-'} · 本机地址: ${(m.local_addrs || []).join(', ') || '-'}`;
+      }
+      const mBody = document.getElementById('meshPeersBody');
+      if (mBody) {
+        const peers = m.peers || [];
+        if (peers.length === 0) {
+          mBody.innerHTML = '<tr><td colspan="6" style="color:#64748b;text-align:center;">暂无其他在线组网节点</td></tr>';
+        } else {
+          mBody.innerHTML = peers.map(p => {
+            const pathBadge = p.active_path === 'direct'
+              ? '<span class="badge badge-ok">直连</span>'
+              : p.active_path === 'cf-relay'
+                ? '<span class="badge badge-warn">需 CF 中转</span>'
+                : '<span class="badge badge-ghost">探测中</span>';
+            const dMs = p.direct_ms != null ? `${Number(p.direct_ms).toFixed(1)} ms` : '-';
+            const cfMs = p.cf_relay_ms != null ? `${Number(p.cf_relay_ms).toFixed(1)} ms` : '-';
+            return `<tr>
+              <td>${esc(p.name || p.id || '-')}</td>
+              <td class="mono">${esc(p.vip || '-')}</td>
+              <td>${pathBadge}</td>
+              <td class="mono">${dMs}</td>
+              <td class="mono">${cfMs}</td>
+              <td class="mono" style="color:#94a3b8;">${esc(p.direct_state || '-')}</td>
+            </tr>`;
+          }).join('');
+        }
+      }
+
       renderSites();
+    }
+
+    async function setMeshMode(mode) {
+      await fetch('/ai/mesh_mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      });
+      refreshAll();
     }
 
     function renderSites() {

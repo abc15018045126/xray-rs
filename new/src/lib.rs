@@ -2,11 +2,13 @@ pub mod config;
 #[cfg(debug_assertions)]
 pub mod debug_panel;
 pub mod dns;
+pub mod mesh;
 pub mod pool;
 pub mod route;
 pub mod tun_windows;
 
-use futures_util::{SinkExt, StreamExt};
+use base64::Engine as _;
+use futures_util::{Sink, SinkExt, Stream};
 use rand::Rng;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
@@ -14,14 +16,14 @@ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::future::Future;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -29,8 +31,6 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HOST, HeaderName, HeaderValue};
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 pub type RawWs = WebSocketStream<TlsStream<OutboundTcp>>;
 
@@ -43,7 +43,7 @@ pub struct OutboundTcp {
 }
 
 impl OutboundTcp {
-    fn new(inner: TcpStream, frag: Option<config::FragmentConfig>) -> Self {
+    pub(crate) fn new(inner: TcpStream, frag: Option<config::FragmentConfig>) -> Self {
         Self {
             inner,
             frag,
@@ -174,10 +174,40 @@ impl AsyncWrite for OutboundTcp {
 
 static RESOLVED_SERVER_IPS: RwLock<Vec<IpAddr>> = RwLock::new(Vec::new());
 static TLS_CONNECTOR: RwLock<Option<TlsConnector>> = RwLock::new(None);
-static LOG_FILE: OnceLock<Mutex<File>> = OnceLock::new();
+static LOG_TX: OnceLock<std::sync::mpsc::SyncSender<String>> = OnceLock::new();
 static START_TIME: OnceLock<Instant> = OnceLock::new();
 static TRAFFIC_UP: AtomicU64 = AtomicU64::new(0);
 static TRAFFIC_DOWN: AtomicU64 = AtomicU64::new(0);
+
+fn init_async_logger(file: Option<File>) {
+    let _ = LOG_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(4096);
+        let _ = std::thread::Builder::new()
+            .name("mini-vless-log".into())
+            .spawn(move || {
+                let mut writer = file.map(BufWriter::new);
+                let stdout = io::stdout();
+                while let Ok(first) = rx.recv() {
+                    let mut out = stdout.lock();
+                    let _ = writeln!(out, "{first}");
+                    if let Some(ref mut w) = writer {
+                        let _ = writeln!(w, "{first}");
+                    }
+                    while let Ok(next) = rx.try_recv() {
+                        let _ = writeln!(out, "{next}");
+                        if let Some(ref mut w) = writer {
+                            let _ = writeln!(w, "{next}");
+                        }
+                    }
+                    let _ = out.flush();
+                    if let Some(ref mut w) = writer {
+                        let _ = w.flush();
+                    }
+                }
+            });
+        tx
+    });
+}
 
 pub fn take_traffic_stats() -> (u64, u64) {
     (
@@ -189,12 +219,12 @@ pub fn take_traffic_stats() -> (u64, u64) {
 pub fn log_line(msg: impl AsRef<str>) {
     let elapsed = START_TIME.get_or_init(Instant::now).elapsed().as_secs_f64();
     let line = format!("[{:7.3}s] {}", elapsed, msg.as_ref());
-    println!("{line}");
-    if let Some(lock) = LOG_FILE.get()
-        && let Ok(mut f) = lock.lock()
-    {
-        let _ = writeln!(f, "{line}");
-        let _ = f.flush();
+    #[cfg(debug_assertions)]
+    debug_panel::record_log(&line);
+    if let Some(tx) = LOG_TX.get() {
+        let _ = tx.try_send(line);
+    } else {
+        println!("{line}");
     }
 }
 
@@ -289,6 +319,7 @@ impl CoreHandle {
             t.abort();
         }
         pool::clear().await;
+        mesh::clear();
         if let Some(h) = self.tun {
             h.shutdown().await;
         }
@@ -324,12 +355,12 @@ where
 
     let _ = route::global();
     pool::start();
+    let mut tasks = mesh::start();
     #[cfg(debug_assertions)]
     let _ = debug_panel::start_debug_server();
 
     let tun = tun_stream.map(|s| tun_windows::start_tun_stream(s, cfg.tun_mtu));
 
-    let mut tasks = Vec::new();
     for listener in listeners {
         tasks.push(tokio::spawn(async move {
             loop {
@@ -370,9 +401,8 @@ pub async fn run_cli() {
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("mini-vless.txt")))
         .unwrap_or_else(|| std::path::PathBuf::from("mini-vless.txt"));
-    if let Ok(f) = OpenOptions::new().create(true).write(true).truncate(true).open(&log_path) {
-        let _ = LOG_FILE.set(Mutex::new(f));
-    }
+    let log_file = OpenOptions::new().create(true).write(true).truncate(true).open(&log_path).ok();
+    init_async_logger(log_file);
 
     let cfg = config::global();
     log_line("== Mini VLESS v6.1 (Rust + Native TUN + Xray config.json) ==");
@@ -416,6 +446,7 @@ pub async fn run_cli() {
 
     let _ = route::global();
     pool::start();
+    let _mesh_tasks = mesh::start();
     #[cfg(debug_assertions)]
     let _ = debug_panel::start_debug_server();
 
@@ -531,40 +562,109 @@ async fn handle_socks5(mut conn: TcpStream) {
     }
     let port = u16::from_be_bytes(port_buf);
 
-    if is_direct_host(&host) {
-        let t_dial = Instant::now();
-        match dial_direct_host(&host, port).await {
-            Ok(direct) => {
-                let dial_ms = t_dial.elapsed().as_secs_f64() * 1000.0;
-                if conn.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.is_err() {
-                    return;
-                }
-                log_line(format!("[SOCKS5-DIRECT] -> {host}:{port}"));
-                bridge(conn, direct, &format!("SOCKS5-DIRECT {host}:{port}"), dial_ms).await;
+    match dial_outbound("SOCKS5", &host, port, true).await {
+        Ok((remote, label, dial_ms)) => {
+            if conn.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.is_err() {
+                return;
             }
-            Err(e) => {
-                log_line(format!("[SOCKS5-DIRECT] {host}:{port} failed: {e}"));
-                let _ = conn.write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-            }
+            bridge(conn, remote, &label, dial_ms).await;
         }
-        return;
+        Err(_) => {
+            let _ = conn.write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+        }
+    }
+}
+
+enum OutboundStream {
+    Mesh(mesh::MeshStream),
+    Direct(TcpStream),
+    Proxy(WsWrapper),
+}
+
+impl AsyncRead for OutboundStream {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            OutboundStream::Mesh(s) => Pin::new(s).poll_read(cx, buf),
+            OutboundStream::Direct(s) => Pin::new(s).poll_read(cx, buf),
+            OutboundStream::Proxy(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for OutboundStream {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        match &mut *self {
+            OutboundStream::Mesh(s) => Pin::new(s).poll_write(cx, buf),
+            OutboundStream::Direct(s) => Pin::new(s).poll_write(cx, buf),
+            OutboundStream::Proxy(s) => Pin::new(s).poll_write(cx, buf),
+        }
     }
 
-    let t_dial = Instant::now();
-    let remote = match dial_vless(&host, port).await {
-        Ok(r) => r,
-        Err(e) => {
-            log_line(format!("[SOCKS5] dial {host}:{port} failed: {e}"));
-            let _ = conn.write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-            return;
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            OutboundStream::Mesh(s) => Pin::new(s).poll_flush(cx),
+            OutboundStream::Direct(s) => Pin::new(s).poll_flush(cx),
+            OutboundStream::Proxy(s) => Pin::new(s).poll_flush(cx),
         }
-    };
-    let dial_ms = t_dial.elapsed().as_secs_f64() * 1000.0;
-    if conn.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.is_err() {
-        return;
     }
-    log_line(format!("[SOCKS5] connected -> {host}:{port}"));
-    bridge(conn, remote, &format!("SOCKS5 {host}:{port}"), dial_ms).await;
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut *self {
+            OutboundStream::Mesh(s) => Pin::new(s).poll_shutdown(cx),
+            OutboundStream::Direct(s) => Pin::new(s).poll_shutdown(cx),
+            OutboundStream::Proxy(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+async fn dial_outbound(
+    proto: &str,
+    host: &str,
+    port: u16,
+    allow_direct: bool,
+) -> io::Result<(OutboundStream, String, f64)> {
+    let t_dial = Instant::now();
+    if let Some(ip) = host
+        .parse::<IpAddr>()
+        .ok()
+        .filter(|&ip| mesh::is_mesh_ip(ip))
+        .or_else(|| mesh::resolve_mesh_domain(host).map(IpAddr::V4))
+    {
+        match mesh::dial_mesh(SocketAddr::new(ip, port)).await {
+            Ok(s) => {
+                let ms = t_dial.elapsed().as_secs_f64() * 1000.0;
+                return Ok((OutboundStream::Mesh(s), format!("{proto}-MESH {ip}:{port}"), ms));
+            }
+            Err(e) => {
+                log_line(format!("[{proto}-MESH] {ip}:{port} failed: {e}"));
+                return Err(e);
+            }
+        }
+    }
+    if allow_direct && is_direct_host(host) {
+        match dial_direct_host(host, port).await {
+            Ok(s) => {
+                let ms = t_dial.elapsed().as_secs_f64() * 1000.0;
+                log_line(format!("[{proto}-DIRECT] -> {host}:{port}"));
+                return Ok((OutboundStream::Direct(s), format!("{proto}-DIRECT {host}:{port}"), ms));
+            }
+            Err(e) => {
+                log_line(format!("[{proto}-DIRECT] {host}:{port} failed: {e}"));
+                return Err(e);
+            }
+        }
+    }
+    match dial_vless(host, port).await {
+        Ok(s) => {
+            let ms = t_dial.elapsed().as_secs_f64() * 1000.0;
+            log_line(format!("[{proto}] connected -> {host}:{port}"));
+            Ok((OutboundStream::Proxy(s), format!("{proto} {host}:{port}"), ms))
+        }
+        Err(e) => {
+            log_line(format!("[{proto}] dial {host}:{port} failed: {e}"));
+            Err(e)
+        }
+    }
 }
 
 async fn handle_socks5_udp_associate(mut conn: TcpStream, atyp: u8) {
@@ -597,7 +697,7 @@ async fn handle_socks5_udp_associate(mut conn: TcpStream, atyp: u8) {
     }
 
     let udp = Arc::new(udp);
-    let mut buf = vec![0u8; 4096];
+    let mut buf = PooledSmallBuf::take();
     let mut tcp_buf = [0u8; 64];
     loop {
         tokio::select! {
@@ -630,7 +730,7 @@ async fn handle_socks5_udp_associate(mut conn: TcpStream, atyp: u8) {
                 let query = buf[hdr_len..n].to_vec();
                 let u = udp.clone();
                 tokio::spawn(async move {
-                    if let Ok(Ok(resp)) = tokio::time::timeout(
+                    if let Ok(Ok(resp)) = pingora_timeout::timeout(
                         Duration::from_secs(6),
                         dns::handle_dns_query(&query),
                     )
@@ -649,12 +749,26 @@ async fn handle_socks5_udp_associate(mut conn: TcpStream, atyp: u8) {
 }
 
 async fn handle_http(mut conn: TcpStream, first_byte: u8) {
-    let mut buf = Vec::with_capacity(1024);
+    let mut buf = PooledHdrBuf::take();
     buf.push(first_byte);
     let mut tmp = [0u8; 1024];
-    let hdr_end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
+    let (hdr_end, method, target, host_hdr) = loop {
+        let mut headers = [httparse::EMPTY_HEADER; 64];
+        let mut req = httparse::Request::new(&mut headers);
+        match req.parse(&buf) {
+            Ok(httparse::Status::Complete(end)) => {
+                let method = req.method.unwrap_or("").to_string();
+                let target = req.path.unwrap_or("").to_string();
+                let host_hdr = req
+                    .headers
+                    .iter()
+                    .find(|h| h.name.eq_ignore_ascii_case("host"))
+                    .and_then(|h| std::str::from_utf8(h.value).ok())
+                    .map(|s| s.trim().to_string());
+                break (end, method, target, host_hdr);
+            }
+            Ok(httparse::Status::Partial) => {}
+            Err(_) => return,
         }
         if buf.len() > 16 * 1024 {
             return;
@@ -665,78 +779,68 @@ async fn handle_http(mut conn: TcpStream, first_byte: u8) {
         }
     };
 
-    let header_str = String::from_utf8_lossy(&buf[..hdr_end]);
-    let first_line = header_str.lines().next().unwrap_or("");
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("");
-
     if method.eq_ignore_ascii_case("CONNECT") {
-        let Some((host, port)) = split_host_port(target, 443) else {
+        let Some((host, port)) = split_host_port(&target, 443) else {
             return;
         };
-        if is_direct_host(&host) {
-            let t_dial = Instant::now();
-            let mut direct = match dial_direct_host(&host, port).await {
-                Ok(d) => d,
-                Err(e) => {
-                    log_line(format!("[HTTP-DIRECT] CONNECT {host}:{port} failed: {e}"));
-                    let _ = conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
-                    return;
-                }
-            };
-            let dial_ms = t_dial.elapsed().as_secs_f64() * 1000.0;
-            if conn.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.is_err() {
-                return;
-            }
-            if buf.len() > hdr_end && direct.write_all(&buf[hdr_end..]).await.is_err() {
-                return;
-            }
-            log_line(format!("[HTTP-DIRECT] CONNECT -> {host}:{port}"));
-            bridge(conn, direct, &format!("HTTP-DIRECT {host}:{port}"), dial_ms).await;
+        let Ok((mut remote, label, dial_ms)) = dial_outbound("HTTP", &host, port, true).await else {
+            let _ = conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
             return;
-        }
-        let t_dial = Instant::now();
-        let mut remote = match dial_vless(&host, port).await {
-            Ok(r) => r,
-            Err(e) => {
-                log_line(format!("[HTTP] CONNECT {host}:{port} failed: {e}"));
-                let _ = conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
-                return;
-            }
         };
-        let dial_ms = t_dial.elapsed().as_secs_f64() * 1000.0;
         if conn.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.is_err() {
             return;
         }
         if buf.len() > hdr_end && remote.write_all(&buf[hdr_end..]).await.is_err() {
             return;
         }
-        log_line(format!("[HTTP] CONNECT -> {host}:{port}"));
-        bridge(conn, remote, &format!("HTTP {host}:{port}"), dial_ms).await;
+        drop(buf);
+        bridge(conn, remote, &label, dial_ms).await;
     } else {
-        let host_hdr = header_str.lines().skip(1).find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.trim().eq_ignore_ascii_case("host").then(|| v.trim())
-        });
         let Some(host_val) = host_hdr else { return; };
-        let Some((host, port)) = split_host_port(host_val, 80) else {
+        let Some((host, port)) = split_host_port(&host_val, 80) else {
             return;
         };
-        let t_dial = Instant::now();
-        let mut remote = match dial_vless(&host, port).await {
-            Ok(r) => r,
-            Err(e) => {
-                log_line(format!("[HTTP] dial {host}:{port} failed: {e}"));
-                return;
-            }
+        let Ok((mut remote, label, dial_ms)) = dial_outbound("HTTP", &host, port, false).await else {
+            let _ = conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+            return;
         };
-        let dial_ms = t_dial.elapsed().as_secs_f64() * 1000.0;
-        if remote.write_all(&buf).await.is_err() {
+        let out_buf = strip_http_proxy_origin(&buf, &target);
+        drop(buf);
+        if remote.write_all(&out_buf).await.is_err() {
             return;
         }
-        bridge(conn, remote, &format!("HTTP {host}:{port}"), dial_ms).await;
+        drop(out_buf);
+        bridge(conn, remote, &label, dial_ms).await;
     }
+}
+
+fn strip_http_proxy_origin(raw: &[u8], target: &str) -> Vec<u8> {
+    let Some(rest) = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("HTTP://"))
+    else {
+        return raw.to_vec();
+    };
+    let origin_path = match rest.find('/') {
+        Some(idx) => &rest[idx..],
+        None => "/",
+    };
+    let Some(line_end) = raw.windows(2).position(|w| w == b"\r\n") else {
+        return raw.to_vec();
+    };
+    let first_line = String::from_utf8_lossy(&raw[..line_end]);
+    let mut parts = first_line.splitn(3, ' ');
+    let (Some(method), Some(_), Some(ver)) = (parts.next(), parts.next(), parts.next()) else {
+        return raw.to_vec();
+    };
+    let mut out = Vec::with_capacity(raw.len());
+    out.extend_from_slice(method.as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(origin_path.as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(ver.as_bytes());
+    out.extend_from_slice(&raw[line_end..]);
+    out
 }
 
 pub fn is_server_ip(ip: IpAddr) -> bool {
@@ -753,6 +857,17 @@ where
     if is_server_ip(dest_addr.ip()) {
         return;
     }
+    if mesh::is_mesh_ip(dest_addr.ip()) {
+        let t_dial = Instant::now();
+        match mesh::dial_mesh(dest_addr).await {
+            Ok(m) => {
+                let dial_ms = t_dial.elapsed().as_secs_f64() * 1000.0;
+                bridge(conn, m, &format!("TUN-MESH {dest_addr}"), dial_ms).await;
+            }
+            Err(e) => log_line(format!("[TUN-MESH] {dest_addr} failed: {e}")),
+        }
+        return;
+    }
     if route::global().is_private_ip(dest_addr.ip()) {
         log_line(format!("[TUN-DIRECT] -> {dest_addr}"));
         let t_dial = Instant::now();
@@ -766,13 +881,18 @@ where
         return;
     }
 
-    let mut peek_buf = vec![0u8; 4096];
-    let initial = match tokio::time::timeout(Duration::from_millis(200), conn.read(&mut peek_buf)).await {
-        Ok(Ok(0)) | Ok(Err(_)) => return,
-        Ok(Ok(n)) => peek_buf[..n].to_vec(),
-        Err(_) => Vec::new(),
+    let mut initial = if is_server_first_port(dest_addr.port()) {
+        None
+    } else {
+        let mut peek_buf = PooledSmallBuf::take();
+        match pingora_timeout::timeout(Duration::from_millis(200), conn.read(&mut peek_buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => return,
+            Ok(Ok(n)) => Some((peek_buf, n)),
+            Err(_) => None,
+        }
     };
-    let sniffed = sniff_host(&initial);
+    let initial_slice: &[u8] = initial.as_ref().map_or(&[], |(b, n)| &b[..*n]);
+    let sniffed = sniff_host(initial_slice);
     let action = {
         let base = route::global().decide(sniffed.as_deref(), Some(dest_addr.ip()), Some(dest_addr.port()));
         #[cfg(debug_assertions)]
@@ -809,7 +929,10 @@ where
             match dial_direct_with_fallback(dest_addr, sniffed.as_deref()).await {
                 Ok(mut direct) => {
                     let dial_ms = t_dial.elapsed().as_secs_f64() * 1000.0;
-                    if !initial.is_empty() && direct.write_all(&initial).await.is_err() {
+                    if let Some((buf, n)) = initial.take()
+                        && n > 0
+                        && direct.write_all(&buf[..n]).await.is_err()
+                    {
                         return;
                     }
                     bridge(conn, direct, &format!("TUN-DIRECT {label}"), dial_ms).await;
@@ -833,10 +956,17 @@ where
         }
     };
     let dial_ms = t_dial.elapsed().as_secs_f64() * 1000.0;
-    if !initial.is_empty() && remote.write_all(&initial).await.is_err() {
+    if let Some((buf, n)) = initial.take()
+        && n > 0
+        && remote.write_all(&buf[..n]).await.is_err()
+    {
         return;
     }
     bridge(conn, remote, &format!("TUN-PROXY {host}:{port}"), dial_ms).await;
+}
+
+fn is_server_first_port(port: u16) -> bool {
+    matches!(port, 21 | 22 | 25 | 110 | 143 | 587 | 3306 | 5432)
 }
 
 fn sniff_host(data: &[u8]) -> Option<String> {
@@ -844,37 +974,21 @@ fn sniff_host(data: &[u8]) -> Option<String> {
 }
 
 fn sniff_http_host(data: &[u8]) -> Option<String> {
-    let head_len = data.len().min(2048);
-    let text = std::str::from_utf8(&data[..head_len]).ok()?;
-    let mut lines = text.split("\r\n");
-    let first = lines.next()?;
-    let method = first.split_whitespace().next()?;
-    if !matches!(
-        method,
-        "GET" | "POST" | "PUT" | "DELETE" | "HEAD" | "OPTIONS" | "PATCH" | "CONNECT"
-    ) {
-        return None;
-    }
-    for line in lines {
-        if line.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':')
-            && k.eq_ignore_ascii_case("host")
-        {
-            let h = v.trim();
-            let host = if let Some(rest) = h.strip_prefix('[') {
-                rest.split(']').next().unwrap_or("")
-            } else {
-                h.split(':').next().unwrap_or("")
-            };
-            if !host.is_empty() && host.parse::<IpAddr>().is_err() {
-                return Some(host.to_string());
-            }
-            return None;
-        }
-    }
-    None
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut req = httparse::Request::new(&mut headers);
+    let _ = req.parse(&data[..data.len().min(2048)]).ok()?;
+    let h = req
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("host"))
+        .and_then(|h| std::str::from_utf8(h.value).ok())?
+        .trim();
+    let host = if let Some(rest) = h.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        h.split(':').next().unwrap_or("")
+    };
+    (!host.is_empty() && host.parse::<IpAddr>().is_err()).then(|| host.to_string())
 }
 
 fn sniff_tls_sni(data: &[u8]) -> Option<String> {
@@ -937,6 +1051,10 @@ async fn dial_direct_with_fallback(dest_addr: SocketAddr, sniffed_host: Option<&
 }
 
 async fn dial_direct_addr(endpoint: SocketAddr) -> io::Result<TcpStream> {
+    dial_direct_addr_timeout(endpoint, Duration::from_secs(6)).await
+}
+
+pub(crate) async fn dial_direct_addr_timeout(endpoint: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
     let domain = if endpoint.is_ipv4() {
         socket2::Domain::IPV4
     } else {
@@ -949,7 +1067,7 @@ async fn dial_direct_addr(endpoint: SocketAddr) -> io::Result<TcpStream> {
     let _ = sock.set_nodelay(true);
     sock.set_nonblocking(true)?;
     let async_sock = TcpSocket::from_std_stream(sock.into());
-    let tcp = tokio::time::timeout(Duration::from_secs(6), async_sock.connect(endpoint))
+    let tcp = pingora_timeout::timeout(timeout, async_sock.connect(endpoint))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "direct TCP connect timeout"))??;
     let _ = tcp.set_nodelay(true);
@@ -959,6 +1077,9 @@ async fn dial_direct_addr(endpoint: SocketAddr) -> io::Result<TcpStream> {
 pub async fn resolve_host_ip(host: &str, port: u16) -> io::Result<IpAddr> {
     let clean = host.trim().trim_matches(|c| c == '[' || c == ']');
     if let Ok(ip) = clean.parse::<IpAddr>() {
+        return Ok(ip);
+    }
+    if let Some(&ip) = config::global().dns_hosts.get(&clean.to_ascii_lowercase()) {
         return Ok(ip);
     }
     if let Some(bs_ip) = config::global().bootstrap_dns
@@ -980,19 +1101,18 @@ pub async fn resolve_host_ip(host: &str, port: u16) -> io::Result<IpAddr> {
 }
 
 async fn query_bootstrap_udp(dns_ip: IpAddr, domain: &str, prefer_v6: bool) -> io::Result<IpAddr> {
-    let qtype: u16 = if prefer_v6 { 28 } else { 1 };
-    let mut pkt = Vec::with_capacity(64);
-    pkt.extend_from_slice(&[0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-    for label in domain.trim_end_matches('.').split('.') {
-        if label.is_empty() || label.len() > 63 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad domain"));
-        }
-        pkt.push(label.len() as u8);
-        pkt.extend_from_slice(label.as_bytes());
-    }
-    pkt.push(0);
-    pkt.extend_from_slice(&qtype.to_be_bytes());
-    pkt.extend_from_slice(&1u16.to_be_bytes());
+    use hickory_proto::op::{Message, MessageType, OpCode, Query};
+    use hickory_proto::rr::{Name, RData, RecordType};
+
+    let qtype = if prefer_v6 { RecordType::AAAA } else { RecordType::A };
+    let name = Name::from_utf8(domain)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("bad domain: {e}")))?;
+    let mut req = Message::new(0x1234, MessageType::Query, OpCode::Query);
+    req.metadata.recursion_desired = true;
+    req.add_query(Query::query(name, qtype));
+    let pkt = req
+        .to_vec()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("dns encode: {e}")))?;
 
     let domain_fam = if dns_ip.is_ipv4() {
         socket2::Domain::IPV4
@@ -1006,61 +1126,30 @@ async fn query_bootstrap_udp(dns_ip: IpAddr, domain: &str, prefer_v6: bool) -> i
     udp.send_to(&pkt, SocketAddr::new(dns_ip, 53)).await?;
 
     let mut resp = [0u8; 512];
-    let n = tokio::time::timeout(Duration::from_secs(2), udp.recv(&mut resp))
+    let n = pingora_timeout::timeout(Duration::from_secs(2), udp.recv(&mut resp))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bootstrap DNS timeout"))??;
-    if n < 12 {
-        return Err(io::Error::other("short bootstrap DNS reply"));
-    }
-    let ancount = u16::from_be_bytes([resp[6], resp[7]]);
-    let mut pos = 12usize;
-    while pos < n && resp[pos] != 0 {
-        if resp[pos] & 0xc0 == 0xc0 {
-            pos += 2;
-            break;
+    let msg = Message::from_vec(&resp[..n])
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bootstrap DNS parse: {e}")))?;
+    for ans in &msg.answers {
+        match &ans.data {
+            RData::A(a) => return Ok(IpAddr::V4(a.0)),
+            RData::AAAA(aaaa) => return Ok(IpAddr::V6(aaaa.0)),
+            _ => {}
         }
-        pos += 1 + resp[pos] as usize;
-    }
-    if pos < n && resp[pos] == 0 {
-        pos += 1;
-    }
-    pos += 4;
-    for _ in 0..ancount {
-        if pos + 12 > n {
-            break;
-        }
-        if resp[pos] & 0xc0 == 0xc0 {
-            pos += 2;
-        } else {
-            while pos < n && resp[pos] != 0 {
-                pos += 1 + resp[pos] as usize;
-            }
-            pos += 1;
-        }
-        if pos + 10 > n {
-            break;
-        }
-        let rtype = u16::from_be_bytes([resp[pos], resp[pos + 1]]);
-        let rdlen = u16::from_be_bytes([resp[pos + 8], resp[pos + 9]]) as usize;
-        pos += 10;
-        if pos + rdlen > n {
-            break;
-        }
-        if rtype == 1 && rdlen == 4 {
-            let b: [u8; 4] = resp[pos..pos + 4].try_into().unwrap();
-            return Ok(IpAddr::V4(Ipv4Addr::from(b)));
-        }
-        if rtype == 28 && rdlen == 16 {
-            let b: [u8; 16] = resp[pos..pos + 16].try_into().unwrap();
-            return Ok(IpAddr::V6(Ipv6Addr::from(b)));
-        }
-        pos += rdlen;
     }
     Err(io::Error::other("bootstrap DNS no answer"))
 }
 
 async fn dial_direct_host(host: &str, port: u16) -> io::Result<TcpStream> {
-    let ip = resolve_host_ip(host, port).await?;
+    let clean = host.trim().trim_matches(|c| c == '[' || c == ']');
+    let ip = if let Ok(ip) = clean.parse::<IpAddr>() {
+        ip
+    } else if let Ok(ip) = dns::resolve_domain_ip(clean, tun_windows::is_ipv6_only()).await {
+        ip
+    } else {
+        resolve_host_ip(clean, port).await?
+    };
     dial_direct_addr(SocketAddr::new(ip, port)).await
 }
 
@@ -1074,186 +1163,321 @@ fn is_direct_host(host: &str) -> bool {
     route::global().is_direct_host(host)
 }
 
-#[cfg(not(debug_assertions))]
 const CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-#[cfg(not(debug_assertions))]
 const UPLINK_ONLY_TIMEOUT: Duration = Duration::from_secs(2);
-#[cfg(not(debug_assertions))]
 const DOWNLINK_ONLY_TIMEOUT: Duration = Duration::from_secs(5);
+const BRIDGE_BUF_LEN: usize = 32 * 1024;
+const BRIDGE_BUF_POOL_CAP: usize = 64;
+const SMALL_BUF_LEN: usize = 4096;
+const SMALL_BUF_POOL_CAP: usize = 64;
+const HDR_BUF_INIT_CAP: usize = 1024;
+const HDR_BUF_MAX_CAP: usize = 16 * 1024;
+const HDR_BUF_POOL_CAP: usize = 64;
 
-#[cfg(not(debug_assertions))]
-async fn bridge<L, R>(local: L, remote: R, label: &str, _connect_ms: f64)
-where
-    L: AsyncRead + AsyncWrite + Unpin,
-    R: AsyncRead + AsyncWrite + Unpin,
-{
-    let (mut lr, mut lw) = tokio::io::split(local);
-    let (mut rr, mut rw) = tokio::io::split(remote);
-    let (mut up, mut down) = (0u64, 0u64);
-    let mut up_buf = vec![0u8; 32 * 1024];
-    let mut down_buf = vec![0u8; 32 * 1024];
-    let (mut up_done, mut down_done) = (false, false);
+static BRIDGE_BUF_POOL: OnceLock<std::sync::Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+static SMALL_BUF_POOL: OnceLock<std::sync::Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+static HDR_BUF_POOL: OnceLock<std::sync::Mutex<Vec<Vec<u8>>>> = OnceLock::new();
 
-    loop {
-        if up_done && down_done {
-            break;
-        }
-        let wait = if up_done {
-            DOWNLINK_ONLY_TIMEOUT
-        } else if down_done {
-            UPLINK_ONLY_TIMEOUT
-        } else {
-            CONN_IDLE_TIMEOUT
-        };
-        let step = tokio::time::timeout(wait, async {
-            tokio::select! {
-                res = lr.read(&mut up_buf), if !up_done => match res {
-                    Ok(0) | Err(_) => {
-                        let _ = rw.shutdown().await;
-                        up_done = true;
-                        true
-                    }
-                    Ok(n) => {
-                        if rw.write_all(&up_buf[..n]).await.is_err() {
-                            return false;
-                        }
-                        up += n as u64;
-                        true
-                    }
-                },
-                res = rr.read(&mut down_buf), if !down_done => match res {
-                    Ok(0) | Err(_) => {
-                        let _ = lw.shutdown().await;
-                        down_done = true;
-                        true
-                    }
-                    Ok(n) => {
-                        if lw.write_all(&down_buf[..n]).await.is_err() {
-                            return false;
-                        }
-                        down += n as u64;
-                        true
-                    }
-                },
-            }
-        })
-        .await;
-        if !matches!(step, Ok(true)) {
-            break;
-        }
-    }
-    TRAFFIC_UP.fetch_add(up, Ordering::Relaxed);
-    TRAFFIC_DOWN.fetch_add(down, Ordering::Relaxed);
-    log_line(format!("[{label}] closed up={up}B down={down}B"));
+struct PooledFixedBuf<const LEN: usize, const CAP: usize> {
+    buf: Vec<u8>,
+    pool: &'static OnceLock<std::sync::Mutex<Vec<Vec<u8>>>>,
 }
 
-#[cfg(debug_assertions)]
+impl<const LEN: usize, const CAP: usize> PooledFixedBuf<LEN, CAP> {
+    fn take_from(pool: &'static OnceLock<std::sync::Mutex<Vec<Vec<u8>>>>) -> Self {
+        let m = pool.get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(CAP)));
+        let buf = m
+            .lock()
+            .ok()
+            .and_then(|mut g| g.pop())
+            .unwrap_or_else(|| vec![0u8; LEN]);
+        Self { buf, pool }
+    }
+}
+
+impl<const LEN: usize, const CAP: usize> std::ops::Deref for PooledFixedBuf<LEN, CAP> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl<const LEN: usize, const CAP: usize> std::ops::DerefMut for PooledFixedBuf<LEN, CAP> {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+}
+
+impl<const LEN: usize, const CAP: usize> Drop for PooledFixedBuf<LEN, CAP> {
+    fn drop(&mut self) {
+        if self.buf.len() == LEN
+            && let Some(m) = self.pool.get()
+            && let Ok(mut g) = m.lock()
+            && g.len() < CAP
+        {
+            g.push(std::mem::take(&mut self.buf));
+        }
+    }
+}
+
+type PooledSmallBuf = PooledFixedBuf<SMALL_BUF_LEN, SMALL_BUF_POOL_CAP>;
+type PooledBridgeBuf = PooledFixedBuf<BRIDGE_BUF_LEN, BRIDGE_BUF_POOL_CAP>;
+
+impl PooledSmallBuf {
+    fn take() -> Self {
+        Self::take_from(&SMALL_BUF_POOL)
+    }
+}
+
+impl PooledBridgeBuf {
+    fn take() -> Self {
+        Self::take_from(&BRIDGE_BUF_POOL)
+    }
+}
+
+struct PooledHdrBuf(Vec<u8>);
+
+impl PooledHdrBuf {
+    fn take() -> Self {
+        let pool = HDR_BUF_POOL.get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(HDR_BUF_POOL_CAP)));
+        if let Ok(mut g) = pool.lock()
+            && let Some(mut buf) = g.pop()
+        {
+            buf.clear();
+            return Self(buf);
+        }
+        Self(Vec::with_capacity(HDR_BUF_INIT_CAP))
+    }
+}
+
+impl std::ops::Deref for PooledHdrBuf {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PooledHdrBuf {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.0
+    }
+}
+
+impl Drop for PooledHdrBuf {
+    fn drop(&mut self) {
+        if self.0.capacity() <= HDR_BUF_MAX_CAP
+            && let Some(pool) = HDR_BUF_POOL.get()
+            && let Ok(mut g) = pool.lock()
+            && g.len() < HDR_BUF_POOL_CAP
+        {
+            let mut v = std::mem::take(&mut self.0);
+            v.clear();
+            g.push(v);
+        }
+    }
+}
+
 async fn bridge<L, R>(local: L, remote: R, label: &str, connect_ms: f64)
 where
     L: AsyncRead + AsyncWrite + Unpin,
     R: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut parts = label.split_whitespace();
-    let outbound = parts.next().unwrap_or("proxy");
-    let target = parts.next().unwrap_or("unknown");
-    let host = target.rsplit_once(':').map(|(a, _)| a).unwrap_or(target);
-    let is_direct = outbound.contains("DIRECT");
-    let t0 = Instant::now();
-    let cap_on = debug_panel::capture().is_enabled();
-    let cid = if cap_on {
-        Some(debug_panel::capture().next_conn_id())
-    } else {
-        None
+    #[cfg(not(debug_assertions))]
+    let _ = connect_ms;
+    #[cfg(debug_assertions)]
+    let (outbound, target, host, is_direct, t0, cid) = {
+        let mut parts = label.split_whitespace();
+        let outbound = parts.next().unwrap_or("proxy");
+        let target = parts.next().unwrap_or("unknown");
+        let host = target.rsplit_once(':').map(|(a, _)| a).unwrap_or(target);
+        let is_direct = outbound.contains("DIRECT");
+        let t0 = Instant::now();
+        let cid = if debug_panel::capture().is_enabled() {
+            Some(debug_panel::capture().next_conn_id())
+        } else {
+            None
+        };
+        (outbound, target, host, is_direct, t0, cid)
     };
 
     let (mut lr, mut lw) = tokio::io::split(local);
     let (mut rr, mut rw) = tokio::io::split(remote);
-    let up_bytes = AtomicU64::new(0);
-    let down_bytes = AtomicU64::new(0);
+    let epoch = Instant::now();
+    let last_activity_ms = AtomicU64::new(0);
+    let up_done = AtomicBool::new(false);
+    let down_done = AtomicBool::new(false);
+    let aborted = AtomicBool::new(false);
+    let state_notify = tokio::sync::Notify::new();
+    #[cfg(debug_assertions)]
+    let started = AtomicBool::new(false);
 
     let up_fut = async {
-        let mut buf = vec![0u8; 32 * 1024];
-        let mut started = false;
+        let mut up = 0u64;
+        let mut buf = PooledBridgeBuf::take();
         loop {
-            let n = lr.read(&mut buf).await?;
-            if n == 0 {
-                if !started {
-                    debug_panel::metrics().record_connect_start(host, outbound, is_direct, false, connect_ms, None);
-                }
-                let _ = rw.shutdown().await;
+            if aborted.load(Ordering::Acquire) {
                 break;
             }
-            if !started {
-                started = true;
-                let feat = debug_panel::inspect_initial_payload(&buf[..n]);
-                debug_panel::metrics().record_connect_start(host, outbound, is_direct, false, connect_ms, Some(feat));
+            let wait = if down_done.load(Ordering::Acquire) {
+                UPLINK_ONLY_TIMEOUT
+            } else {
+                let elapsed_ms = epoch.elapsed().as_millis() as u64;
+                let idle_ms = elapsed_ms.saturating_sub(last_activity_ms.load(Ordering::Relaxed));
+                let total_ms = CONN_IDLE_TIMEOUT.as_millis() as u64;
+                if idle_ms >= total_ms {
+                    break;
+                }
+                Duration::from_millis(total_ms - idle_ms)
+            };
+            let read_res = tokio::select! {
+                r = pingora_timeout::timeout(wait, lr.read(&mut buf)) => match r {
+                    Ok(res) => Some(res),
+                    Err(_) => {
+                        if down_done.load(Ordering::Acquire) || aborted.load(Ordering::Acquire) {
+                            break;
+                        }
+                        continue;
+                    }
+                },
+                _ = state_notify.notified(), if !down_done.load(Ordering::Acquire) || aborted.load(Ordering::Acquire) => None,
+            };
+            let Some(res) = read_res else { continue; };
+            match res {
+                Ok(0) | Err(_) => {
+                    #[cfg(debug_assertions)]
+                    if !started.swap(true, Ordering::AcqRel) {
+                        debug_panel::metrics().record_connect_start(host, outbound, is_direct, false, connect_ms, None);
+                    }
+                    let _ = rw.shutdown().await;
+                    break;
+                }
+                Ok(n) => {
+                    last_activity_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    #[cfg(debug_assertions)]
+                    {
+                        if !started.swap(true, Ordering::AcqRel) {
+                            let feat = debug_panel::inspect_initial_payload(&buf[..n]);
+                            debug_panel::metrics().record_connect_start(host, outbound, is_direct, false, connect_ms, Some(feat));
+                        }
+                        if let Some(id) = cid {
+                            debug_panel::capture().record_chunk(
+                                id,
+                                host,
+                                "local",
+                                target,
+                                debug_panel::Direction::ClientToServer,
+                                outbound,
+                                is_direct,
+                                &buf[..n],
+                            );
+                        }
+                    }
+                    if rw.write_all(&buf[..n]).await.is_err() {
+                        aborted.store(true, Ordering::Release);
+                        break;
+                    }
+                    up += n as u64;
+                }
             }
-            if let Some(id) = cid {
-                debug_panel::capture().record_chunk(
-                    id,
-                    host,
-                    "local",
-                    target,
-                    debug_panel::Direction::ClientToServer,
-                    outbound,
-                    is_direct,
-                    &buf[..n],
-                );
-            }
-            rw.write_all(&buf[..n]).await?;
-            up_bytes.fetch_add(n as u64, Ordering::Relaxed);
         }
-        io::Result::Ok(())
+        up_done.store(true, Ordering::Release);
+        state_notify.notify_waiters();
+        up
     };
 
     let down_fut = async {
-        let mut buf = vec![0u8; 32 * 1024];
+        let mut down = 0u64;
+        let mut buf = PooledBridgeBuf::take();
+        #[cfg(debug_assertions)]
         let mut first_down = true;
         loop {
-            let n = rr.read(&mut buf).await?;
-            if n == 0 {
-                let _ = lw.shutdown().await;
+            if aborted.load(Ordering::Acquire) {
                 break;
             }
-            if first_down {
-                first_down = false;
-                debug_panel::metrics().record_ttfb(host, is_direct, t0.elapsed().as_secs_f64() * 1000.0);
+            let wait = if up_done.load(Ordering::Acquire) {
+                DOWNLINK_ONLY_TIMEOUT
+            } else {
+                let elapsed_ms = epoch.elapsed().as_millis() as u64;
+                let idle_ms = elapsed_ms.saturating_sub(last_activity_ms.load(Ordering::Relaxed));
+                let total_ms = CONN_IDLE_TIMEOUT.as_millis() as u64;
+                if idle_ms >= total_ms {
+                    break;
+                }
+                Duration::from_millis(total_ms - idle_ms)
+            };
+            let read_res = tokio::select! {
+                r = pingora_timeout::timeout(wait, rr.read(&mut buf)) => match r {
+                    Ok(res) => Some(res),
+                    Err(_) => {
+                        if up_done.load(Ordering::Acquire) || aborted.load(Ordering::Acquire) {
+                            break;
+                        }
+                        continue;
+                    }
+                },
+                _ = state_notify.notified(), if !up_done.load(Ordering::Acquire) || aborted.load(Ordering::Acquire) => None,
+            };
+            let Some(res) = read_res else { continue; };
+            match res {
+                Ok(0) | Err(_) => {
+                    let _ = lw.shutdown().await;
+                    break;
+                }
+                Ok(n) => {
+                    last_activity_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    #[cfg(debug_assertions)]
+                    {
+                        if first_down {
+                            first_down = false;
+                            debug_panel::metrics().record_ttfb(host, is_direct, t0.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        if let Some(id) = cid {
+                            debug_panel::capture().record_chunk(
+                                id,
+                                host,
+                                "local",
+                                target,
+                                debug_panel::Direction::ServerToClient,
+                                outbound,
+                                is_direct,
+                                &buf[..n],
+                            );
+                        }
+                    }
+                    if lw.write_all(&buf[..n]).await.is_err() {
+                        aborted.store(true, Ordering::Release);
+                        break;
+                    }
+                    down += n as u64;
+                }
             }
-            if let Some(id) = cid {
-                debug_panel::capture().record_chunk(
-                    id,
-                    host,
-                    "local",
-                    target,
-                    debug_panel::Direction::ServerToClient,
-                    outbound,
-                    is_direct,
-                    &buf[..n],
-                );
-            }
-            lw.write_all(&buf[..n]).await?;
-            down_bytes.fetch_add(n as u64, Ordering::Relaxed);
         }
-        io::Result::Ok(())
+        down_done.store(true, Ordering::Release);
+        state_notify.notify_waiters();
+        down
     };
 
-    let (up_res, down_res) = tokio::join!(up_fut, down_fut);
-    let up = up_bytes.load(Ordering::Relaxed);
-    let down = down_bytes.load(Ordering::Relaxed);
+    let (up, down) = tokio::join!(up_fut, down_fut);
     TRAFFIC_UP.fetch_add(up, Ordering::Relaxed);
     TRAFFIC_DOWN.fetch_add(down, Ordering::Relaxed);
-    let flow = cid.and_then(|id| debug_panel::capture().flow_snapshot(id));
-    let dur_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    debug_panel::metrics().record_connect_end(host, is_direct, up, down, dur_ms, flow);
-    match (up_res, down_res) {
-        (Ok(()), Ok(())) => log_line(format!("[{label}] closed up={up}B down={down}B")),
-        (Err(e), _) | (_, Err(e)) => log_line(format!("[{label}] bridge err: {e} (up={up}B down={down}B)")),
+    #[cfg(debug_assertions)]
+    {
+        if !started.load(Ordering::Acquire) {
+            debug_panel::metrics().record_connect_start(host, outbound, is_direct, false, connect_ms, None);
+        }
+        let flow = cid.and_then(|id| debug_panel::capture().flow_snapshot(id));
+        let dur_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        debug_panel::metrics().record_connect_end(host, is_direct, up, down, dur_ms, flow);
     }
+    log_line(format!("[{label}] closed up={up}B down={down}B"));
 }
 
 async fn resolve_server_ips(host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
     let clean = host.trim().trim_matches(|c| c == '[' || c == ']');
     if let Ok(ip) = clean.parse::<IpAddr>() {
+        return Ok(vec![ip]);
+    }
+    if let Some(&ip) = config::global().dns_hosts.get(&clean.to_ascii_lowercase()) {
         return Ok(vec![ip]);
     }
     let mut v4 = None;
@@ -1324,11 +1548,13 @@ async fn connect_tcp_endpoint(ip: IpAddr, port: u16) -> io::Result<TcpStream> {
         socket2::Domain::IPV6
     };
     let sock = socket2::Socket::new(domain, socket2::Type::STREAM, None)?;
-    tun_windows::bind_physical_interface(&sock, domain)?;
+    if !ip.is_loopback() {
+        tun_windows::bind_physical_interface(&sock, domain)?;
+    }
     let _ = sock.set_nodelay(true);
     sock.set_nonblocking(true)?;
     let async_sock = TcpSocket::from_std_stream(sock.into());
-    let tcp = tokio::time::timeout(Duration::from_secs(5), async_sock.connect(endpoint))
+    let tcp = pingora_timeout::timeout(Duration::from_secs(5), async_sock.connect(endpoint))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP connect timeout"))??;
     let _ = tcp.set_nodelay(true);
@@ -1354,10 +1580,17 @@ async fn connect_happy_eyeballs(ips: &[IpAddr], port: u16) -> io::Result<TcpStre
             tokio::select! {
                 res = &mut f1 => match res {
                     Ok(tcp) => Ok(tcp),
-                    Err(_) => f2.await,
+                    Err(_) => {
+                        let tcp = f2.await?;
+                        promote_preferred_server_ip(second);
+                        Ok(tcp)
+                    }
                 },
                 res = &mut f2 => match res {
-                    Ok(tcp) => Ok(tcp),
+                    Ok(tcp) => {
+                        promote_preferred_server_ip(second);
+                        Ok(tcp)
+                    }
                     Err(_) => f1.await,
                 },
             }
@@ -1365,25 +1598,40 @@ async fn connect_happy_eyeballs(ips: &[IpAddr], port: u16) -> io::Result<TcpStre
     }
 }
 
-async fn dial_raw_websocket_with(
+fn promote_preferred_server_ip(winner: IpAddr) {
+    if let Ok(mut ips) = RESOLVED_SERVER_IPS.write()
+        && let Some(pos) = ips.iter().position(|&ip| ip == winner)
+        && pos > 0
+    {
+        ips.swap(0, pos);
+    }
+}
+
+async fn dial_ws_with_path(
     cfg: &config::AppConfig,
     ips: &[IpAddr],
     tls_conn: &TlsConnector,
+    ws_path: &str,
     early_data_b64: Option<&str>,
-) -> io::Result<RawWs> {
+    record_metrics: bool,
+) -> io::Result<(RawWs, tokio_tungstenite::tungstenite::handshake::client::Response)> {
+    #[cfg(not(debug_assertions))]
+    let _ = record_metrics;
     #[cfg(debug_assertions)]
     let t_tcp0 = Instant::now();
     let tcp = match connect_happy_eyeballs(ips, cfg.server_port).await {
         Ok(t) => t,
         Err(e) => {
             #[cfg(debug_assertions)]
-            debug_panel::metrics().record_upstream_dial(
-                t_tcp0.elapsed().as_secs_f64() * 1000.0,
-                0.0,
-                0.0,
-                e.kind() == io::ErrorKind::TimedOut,
-                false,
-            );
+            if record_metrics {
+                debug_panel::metrics().record_upstream_dial(
+                    t_tcp0.elapsed().as_secs_f64() * 1000.0,
+                    0.0,
+                    0.0,
+                    e.kind() == io::ErrorKind::TimedOut,
+                    false,
+                );
+            }
             return Err(e);
         }
     };
@@ -1393,16 +1641,20 @@ async fn dial_raw_websocket_with(
     let sni = ServerName::try_from(cfg.sni.clone())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid SNI"))?;
     let tcp = OutboundTcp::new(tcp, cfg.fragment);
-    let tls = match tokio::time::timeout(Duration::from_secs(5), tls_conn.connect(sni, tcp)).await {
+    let tls = match pingora_timeout::timeout(Duration::from_secs(5), tls_conn.connect(sni, tcp)).await {
         Ok(Ok(t)) => t,
         Ok(Err(e)) => {
             #[cfg(debug_assertions)]
-            debug_panel::metrics().record_upstream_dial(tcp_ms, t_tls0.elapsed().as_secs_f64() * 1000.0, 0.0, false, false);
+            if record_metrics {
+                debug_panel::metrics().record_upstream_dial(tcp_ms, t_tls0.elapsed().as_secs_f64() * 1000.0, 0.0, false, false);
+            }
             return Err(e);
         }
         Err(_) => {
             #[cfg(debug_assertions)]
-            debug_panel::metrics().record_upstream_dial(tcp_ms, t_tls0.elapsed().as_secs_f64() * 1000.0, 0.0, false, true);
+            if record_metrics {
+                debug_panel::metrics().record_upstream_dial(tcp_ms, t_tls0.elapsed().as_secs_f64() * 1000.0, 0.0, false, true);
+            }
             return Err(io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timeout"));
         }
     };
@@ -1413,8 +1665,8 @@ async fn dial_raw_websocket_with(
         let mut tls = tls;
         let ws_key = tokio_tungstenite::tungstenite::handshake::client::generate_key();
         let mut raw_req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: {}\r\n",
-            cfg.ws_path, cfg.ws_host, ws_key, ed_b64
+            "GET {ws_path} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: {ed_b64}\r\n",
+            cfg.ws_host
         );
         for (k, v) in &cfg.ws_headers {
             if !k.contains(['\r', '\n']) && !v.contains(['\r', '\n']) {
@@ -1422,24 +1674,41 @@ async fn dial_raw_websocket_with(
             }
         }
         raw_req.push_str("\r\n");
-        tokio::time::timeout(Duration::from_secs(5), async {
+        pingora_timeout::timeout(Duration::from_secs(5), async {
             tls.write_all(raw_req.as_bytes()).await?;
             tls.flush().await
         })
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WS early-data write timeout"))??;
 
-        let mut resp_buf = Vec::with_capacity(1024);
+        let mut resp_buf = PooledHdrBuf::take();
         let mut tmp = [0u8; 1024];
-        let hdr_end = tokio::time::timeout(Duration::from_secs(5), async {
+        let hdr_end = pingora_timeout::timeout(Duration::from_secs(5), async {
             loop {
                 let n = tls.read(&mut tmp).await?;
                 if n == 0 {
                     return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "WS early-data EOF"));
                 }
                 resp_buf.extend_from_slice(&tmp[..n]);
-                if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    return Ok(pos + 4);
+                let mut headers = [httparse::EMPTY_HEADER; 64];
+                let mut parsed = httparse::Response::new(&mut headers);
+                match parsed.parse(&resp_buf) {
+                    Ok(httparse::Status::Complete(end)) => {
+                        if parsed.code != Some(101) {
+                            return Err(io::Error::other(format!(
+                                "WS early-data rejected: HTTP {:?}",
+                                parsed.code
+                            )));
+                        }
+                        return Ok(end);
+                    }
+                    Ok(httparse::Status::Partial) => {}
+                    Err(e) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("WS early-data bad HTTP: {e}"),
+                        ));
+                    }
                 }
                 if resp_buf.len() > 16 * 1024 {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "WS response too large"));
@@ -1449,24 +1718,30 @@ async fn dial_raw_websocket_with(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WS early-data handshake timeout"))??;
 
-        let status = String::from_utf8_lossy(&resp_buf[..hdr_end]);
-        let first_line = status.lines().next().unwrap_or("");
-        if !first_line.contains(" 101 ") && !first_line.ends_with(" 101") {
-            return Err(io::Error::other(format!("WS early-data rejected: {first_line}")));
-        }
+        let leftover = if hdr_end < resp_buf.len() {
+            resp_buf[hdr_end..].to_vec()
+        } else {
+            Vec::new()
+        };
+        drop(resp_buf);
         let ws = WebSocketStream::from_partially_read(
             tls,
-            resp_buf[hdr_end..].to_vec(),
+            leftover,
             tokio_tungstenite::tungstenite::protocol::Role::Client,
             None,
         )
         .await;
         #[cfg(debug_assertions)]
-        debug_panel::metrics().record_upstream_dial(tcp_ms, tls_ms, t_ws0.elapsed().as_secs_f64() * 1000.0, false, false);
-        return Ok(ws);
+        if record_metrics {
+            debug_panel::metrics().record_upstream_dial(tcp_ms, tls_ms, t_ws0.elapsed().as_secs_f64() * 1000.0, false, false);
+        }
+        return Ok((
+            ws,
+            tokio_tungstenite::tungstenite::handshake::client::Response::new(None),
+        ));
     }
 
-    let ws_url = format!("wss://{}{}", cfg.ws_host, cfg.ws_path);
+    let ws_url = format!("wss://{}{}", cfg.ws_host, ws_path);
     let mut req = ws_url
         .into_client_request()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid WS URL: {e}")))?;
@@ -1482,7 +1757,7 @@ async fn dial_raw_websocket_with(
         }
     }
 
-    let (ws, _) = match tokio::time::timeout(
+    let pair = match pingora_timeout::timeout(
         Duration::from_secs(5),
         tokio_tungstenite::client_async(req, tls),
     )
@@ -1491,22 +1766,59 @@ async fn dial_raw_websocket_with(
         Ok(Ok(pair)) => pair,
         Ok(Err(e)) => {
             #[cfg(debug_assertions)]
-            debug_panel::metrics().record_upstream_dial(tcp_ms, tls_ms, t_ws0.elapsed().as_secs_f64() * 1000.0, false, false);
+            if record_metrics {
+                debug_panel::metrics().record_upstream_dial(tcp_ms, tls_ms, t_ws0.elapsed().as_secs_f64() * 1000.0, false, false);
+            }
             return Err(io::Error::other(format!("WS handshake failed: {e}")));
         }
         Err(_) => {
             #[cfg(debug_assertions)]
-            debug_panel::metrics().record_upstream_dial(tcp_ms, tls_ms, t_ws0.elapsed().as_secs_f64() * 1000.0, false, true);
+            if record_metrics {
+                debug_panel::metrics().record_upstream_dial(tcp_ms, tls_ms, t_ws0.elapsed().as_secs_f64() * 1000.0, false, true);
+            }
             return Err(io::Error::new(io::ErrorKind::TimedOut, "WS handshake timeout"));
         }
     };
     #[cfg(debug_assertions)]
-    debug_panel::metrics().record_upstream_dial(tcp_ms, tls_ms, t_ws0.elapsed().as_secs_f64() * 1000.0, false, false);
+    if record_metrics {
+        debug_panel::metrics().record_upstream_dial(tcp_ms, tls_ms, t_ws0.elapsed().as_secs_f64() * 1000.0, false, false);
+    }
 
-    Ok(ws)
+    Ok(pair)
 }
 
-fn build_vless_header(uuid: &[u8; 16], host: &str, port: u16) -> Vec<u8> {
+async fn dial_raw_websocket_with(
+    cfg: &config::AppConfig,
+    ips: &[IpAddr],
+    tls_conn: &TlsConnector,
+    early_data_b64: Option<&str>,
+) -> io::Result<RawWs> {
+    dial_ws_with_path(cfg, ips, tls_conn, &cfg.ws_path, early_data_b64, true)
+        .await
+        .map(|(ws, _)| ws)
+}
+
+pub(crate) async fn dial_ws_custom_path(path_and_query: &str) -> io::Result<(RawWs, bool)> {
+    let cfg = config::global();
+    let ips = RESOLVED_SERVER_IPS
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if ips.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotConnected, "server IPs not resolved"));
+    }
+    let tls_conn = tls_connector();
+    let (ws, resp) = dial_ws_with_path(&cfg, &ips, &tls_conn, path_and_query, None, false).await?;
+    let has_mesh = resp
+        .headers()
+        .get("x-mesh")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false);
+    Ok((ws, has_mesh))
+}
+
+pub(crate) fn build_vless_header(uuid: &[u8; 16], host: &str, port: u16) -> Vec<u8> {
     let mut header = Vec::with_capacity(64);
     header.push(0x00);
     header.extend_from_slice(uuid);
@@ -1579,205 +1891,322 @@ pub async fn dial_vless(host: &str, port: u16) -> io::Result<WsWrapper> {
     Ok(WsWrapper::new(ws, header))
 }
 
-pub struct WsWrapper {
-    reader: DuplexStream,
-    writer: DuplexStream,
+pub struct DirectWsStream {
+    ws: RawWs,
+    pending_header: Option<Vec<u8>>,
+    header_parsed: bool,
+    header_buf: Vec<u8>,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    flushing_len: Option<usize>,
+    pending_pong: Option<Vec<u8>>,
+}
+
+impl DirectWsStream {
+    pub(crate) fn new(ws: RawWs, pending_header: Option<Vec<u8>>, strip_vless_resp: bool) -> Self {
+        Self {
+            ws,
+            pending_header,
+            header_parsed: !strip_vless_resp,
+            header_buf: Vec::new(),
+            read_buf: Vec::new(),
+            read_pos: 0,
+            flushing_len: None,
+            pending_pong: None,
+        }
+    }
+}
+
+impl AsyncRead for DirectWsStream {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if self.read_pos < self.read_buf.len() {
+            let avail = &self.read_buf[self.read_pos..];
+            let n = avail.len().min(buf.remaining());
+            buf.put_slice(&avail[..n]);
+            self.read_pos += n;
+            if self.read_pos >= self.read_buf.len() {
+                self.read_buf.clear();
+                self.read_pos = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+
+        loop {
+            if self.pending_pong.is_some()
+                && let Poll::Ready(Ok(())) = Pin::new(&mut self.ws).poll_ready(cx)
+                && let Some(p) = self.pending_pong.take()
+            {
+                let _ = Pin::new(&mut self.ws).start_send(Message::Pong(p));
+                let _ = Pin::new(&mut self.ws).poll_flush(cx);
+            }
+
+            match Pin::new(&mut self.ws).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) | Poll::Ready(Some(Ok(Message::Close(_)))) => {
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Err(io::Error::other(e.to_string())));
+                }
+                Poll::Ready(Some(Ok(Message::Ping(p)))) => {
+                    if let Poll::Ready(Ok(())) = Pin::new(&mut self.ws).poll_ready(cx) {
+                        let _ = Pin::new(&mut self.ws).start_send(Message::Pong(p));
+                        let _ = Pin::new(&mut self.ws).poll_flush(cx);
+                    } else {
+                        self.pending_pong = Some(p);
+                    }
+                }
+                Poll::Ready(Some(Ok(Message::Binary(bin)))) => {
+                    if self.header_parsed {
+                        if bin.is_empty() {
+                            continue;
+                        }
+                        let n = bin.len().min(buf.remaining());
+                        buf.put_slice(&bin[..n]);
+                        if n < bin.len() {
+                            self.read_buf = bin;
+                            self.read_pos = n;
+                        }
+                        return Poll::Ready(Ok(()));
+                    }
+
+                    if self.header_buf.is_empty() && bin.len() >= 2 {
+                        let hdr_len = 2 + bin[1] as usize;
+                        if bin.len() >= hdr_len {
+                            self.header_parsed = true;
+                            if bin.len() == hdr_len {
+                                continue;
+                            }
+                            let payload = &bin[hdr_len..];
+                            let n = payload.len().min(buf.remaining());
+                            buf.put_slice(&payload[..n]);
+                            if n < payload.len() {
+                                self.read_buf = bin;
+                                self.read_pos = hdr_len + n;
+                            }
+                            return Poll::Ready(Ok(()));
+                        }
+                    }
+
+                    self.header_buf.extend_from_slice(&bin);
+                    if self.header_buf.len() >= 2 {
+                        let hdr_len = 2 + self.header_buf[1] as usize;
+                        if self.header_buf.len() >= hdr_len {
+                            self.header_parsed = true;
+                            let total = self.header_buf.len();
+                            if total == hdr_len {
+                                self.header_buf.clear();
+                                continue;
+                            }
+                            let payload = &self.header_buf[hdr_len..];
+                            let n = payload.len().min(buf.remaining());
+                            buf.put_slice(&payload[..n]);
+                            if n < payload.len() {
+                                self.read_buf = std::mem::take(&mut self.header_buf);
+                                self.read_pos = hdr_len + n;
+                            } else {
+                                self.header_buf.clear();
+                            }
+                            return Poll::Ready(Ok(()));
+                        }
+                    }
+                }
+                Poll::Ready(Some(Ok(_))) => {}
+            }
+        }
+    }
+}
+
+impl AsyncWrite for DirectWsStream {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if let Some(n) = self.flushing_len {
+            return match Pin::new(&mut self.ws).poll_flush(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    self.flushing_len = None;
+                    Poll::Ready(Err(io::Error::other(e.to_string())))
+                }
+                Poll::Ready(Ok(())) => {
+                    self.flushing_len = None;
+                    Poll::Ready(Ok(n))
+                }
+            };
+        }
+
+        if self.pending_pong.is_some() {
+            match Pin::new(&mut self.ws).poll_ready(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(io::Error::other(e.to_string()))),
+                Poll::Ready(Ok(())) => {
+                    if let Some(p) = self.pending_pong.take()
+                        && let Err(e) = Pin::new(&mut self.ws).start_send(Message::Pong(p))
+                    {
+                        return Poll::Ready(Err(io::Error::other(e.to_string())));
+                    }
+                }
+            }
+        }
+
+        match Pin::new(&mut self.ws).poll_ready(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(io::Error::other(e.to_string()))),
+            Poll::Ready(Ok(())) => {}
+        }
+
+        let frame = if let Some(mut hdr) = self.pending_header.take() {
+            hdr.extend_from_slice(buf);
+            hdr
+        } else {
+            buf.to_vec()
+        };
+        if let Err(e) = Pin::new(&mut self.ws).start_send(Message::Binary(frame)) {
+            return Poll::Ready(Err(io::Error::other(e.to_string())));
+        }
+
+        match Pin::new(&mut self.ws).poll_flush(cx) {
+            Poll::Pending => {
+                self.flushing_len = Some(buf.len());
+                Poll::Pending
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(io::Error::other(e.to_string()))),
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(buf.len())),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.ws)
+            .poll_flush(cx)
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.ws)
+            .poll_close(cx)
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+}
+
+type EarlyDataDialFut = Pin<Box<dyn Future<Output = io::Result<RawWs>> + Send>>;
+
+pub enum WsWrapper {
+    Direct(Box<DirectWsStream>),
+    PendingEarlyData {
+        vless_header: Vec<u8>,
+        max_ed: usize,
+        read_waker: Option<std::task::Waker>,
+    },
+    DialingEarlyData {
+        fut: EarlyDataDialFut,
+        pending_len: usize,
+        read_waker: Option<std::task::Waker>,
+    },
 }
 
 impl WsWrapper {
     fn new(ws: RawWs, vless_header: Vec<u8>) -> Self {
-        let (client_read, server_write) = tokio::io::duplex(64 * 1024);
-        let (server_read, client_write) = tokio::io::duplex(64 * 1024);
-        spawn_ws_pump(ws, Some(vless_header), client_read, client_write);
-        Self {
-            reader: server_read,
-            writer: server_write,
-        }
+        Self::Direct(Box::new(DirectWsStream::new(ws, Some(vless_header), true)))
     }
 
     fn new_early_data(vless_header: Vec<u8>, max_ed: usize) -> Self {
-        let (mut client_read, server_write) = tokio::io::duplex(64 * 1024);
-        let (server_read, client_write) = tokio::io::duplex(64 * 1024);
-
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 32 * 1024];
-            let first_payload = match client_read.read(&mut buf).await {
-                Ok(n) if n > 0 => {
-                    let initial = buf[..n].to_vec();
-                    coalesce_tls_hello(&mut client_read, &initial, &mut buf).await
-                }
-                _ => return,
-            };
-            let mut combined = Vec::with_capacity(vless_header.len() + first_payload.len());
-            combined.extend_from_slice(&vless_header);
-            combined.extend_from_slice(&first_payload);
-
-            let ed_len = combined.len().min(max_ed);
-            let b64 = base64url_encode(&combined[..ed_len]);
-            let mut ws = match dial_raw_websocket_ed(Some(&b64)).await {
-                Ok(w) => w,
-                Err(e) => {
-                    log_line(format!("[WS-ED] dial failed: {e}"));
-                    return;
-                }
-            };
-            if combined.len() > ed_len
-                && ws.send(Message::Binary(combined[ed_len..].to_vec())).await.is_err()
-            {
-                return;
-            }
-            spawn_ws_pump(ws, None, client_read, client_write);
-        });
-
-        Self {
-            reader: server_read,
-            writer: server_write,
+        Self::PendingEarlyData {
+            vless_header,
+            max_ed,
+            read_waker: None,
         }
     }
-}
 
-async fn coalesce_tls_hello(client_read: &mut DuplexStream, initial: &[u8], buf: &mut [u8]) -> Vec<u8> {
-    let mut payload = initial.to_vec();
-    if payload.len() >= 5 && payload[0] == 0x16 && payload[1] == 0x03 {
-        let rec_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
-        if rec_len > 0 && rec_len < 16384 {
-            let target_len = 5 + rec_len;
-            let deadline = Instant::now() + Duration::from_millis(50);
-            while payload.len() < target_len && Instant::now() < deadline {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                match tokio::time::timeout(rem, client_read.read(buf)).await {
-                    Ok(Ok(m)) if m > 0 => payload.extend_from_slice(&buf[..m]),
-                    _ => break,
+    fn poll_early_data_dial(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let Self::DialingEarlyData {
+            fut,
+            pending_len,
+            read_waker,
+        } = self
+        else {
+            return Poll::Ready(Ok(0));
+        };
+        match fut.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(ws)) => {
+                let n = *pending_len;
+                let waker = read_waker.take();
+                *self = Self::Direct(Box::new(DirectWsStream::new(ws, None, true)));
+                if let Some(w) = waker {
+                    w.wake();
                 }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(e)) => {
+                if let Some(w) = read_waker.take() {
+                    w.wake();
+                }
+                Poll::Ready(Err(e))
             }
         }
     }
-    payload
-}
-
-fn spawn_ws_pump(
-    ws: RawWs,
-    mut pending_header: Option<Vec<u8>>,
-    mut client_read: DuplexStream,
-    mut client_write: DuplexStream,
-) {
-    let (mut ws_sink, mut ws_stream) = ws.split();
-    let (pong_tx, mut pong_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
-
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 32 * 1024];
-        loop {
-            tokio::select! {
-                res = client_read.read(&mut buf) => match res {
-                    Ok(0) => {
-                        let cf = CloseFrame { code: CloseCode::Normal, reason: "".into() };
-                        let _ = tokio::time::timeout(Duration::from_secs(3), ws_sink.send(Message::Close(Some(cf)))).await;
-                        let _ = ws_sink.close().await;
-                        break;
-                    }
-                    Ok(n) => {
-                        let frame = if let Some(hdr) = pending_header.take() {
-                            let initial = buf[..n].to_vec();
-                            let payload = coalesce_tls_hello(&mut client_read, &initial, &mut buf).await;
-                            let mut combined = Vec::with_capacity(hdr.len() + payload.len());
-                            combined.extend_from_slice(&hdr);
-                            combined.extend_from_slice(&payload);
-                            combined
-                        } else {
-                            buf[..n].to_vec()
-                        };
-                        if ws_sink.send(Message::Binary(frame)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                },
-                msg = pong_rx.recv() => match msg {
-                    Some(payload) => {
-                        if ws_sink.send(Message::Pong(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => break,
-                }
-            }
-        }
-    });
-
-    tokio::spawn(async move {
-        let mut header_parsed = false;
-        let mut header_buf = Vec::with_capacity(16);
-        while let Some(item) = ws_stream.next().await {
-            match item {
-                Ok(Message::Binary(bin)) => {
-                    if header_parsed {
-                        if !bin.is_empty() && client_write.write_all(&bin).await.is_err() {
-                            break;
-                        }
-                    } else {
-                        header_buf.extend_from_slice(&bin);
-                        if header_buf.len() >= 2 {
-                            let hdr_len = 2 + header_buf[1] as usize;
-                            if header_buf.len() >= hdr_len {
-                                header_parsed = true;
-                                if header_buf.len() > hdr_len
-                                    && client_write.write_all(&header_buf[hdr_len..]).await.is_err()
-                                {
-                                    break;
-                                }
-                                header_buf.clear();
-                            }
-                        }
-                    }
-                }
-                Ok(Message::Ping(payload)) => {
-                    let _ = pong_tx.try_send(payload);
-                }
-                Ok(Message::Close(_)) => break,
-                Ok(_) => {}
-                Err(_) => break,
-            }
-        }
-    });
-}
-
-fn base64url_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 0x3f) as usize] as char);
-        }
-    }
-    out
 }
 
 impl AsyncRead for WsWrapper {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.reader).poll_read(cx, buf)
+        match &mut *self {
+            WsWrapper::Direct(s) => Pin::new(&mut **s).poll_read(cx, buf),
+            WsWrapper::PendingEarlyData { read_waker, .. }
+            | WsWrapper::DialingEarlyData { read_waker, .. } => {
+                *read_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
     }
 }
 
 impl AsyncWrite for WsWrapper {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.writer).poll_write(cx, buf)
+        match &mut *self {
+            WsWrapper::Direct(s) => Pin::new(&mut **s).poll_write(cx, buf),
+            WsWrapper::PendingEarlyData {
+                vless_header,
+                max_ed,
+                read_waker,
+            } => {
+                let mut combined = Vec::with_capacity(vless_header.len() + buf.len());
+                combined.extend_from_slice(vless_header);
+                combined.extend_from_slice(buf);
+                let ed_len = combined.len().min(*max_ed);
+                let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&combined[..ed_len]);
+                let overflow = combined[ed_len..].to_vec();
+                let waker = read_waker.take();
+                let fut: EarlyDataDialFut = Box::pin(async move {
+                    let mut ws = dial_raw_websocket_ed(Some(&b64)).await?;
+                    if !overflow.is_empty() {
+                        ws.send(Message::Binary(overflow))
+                            .await
+                            .map_err(|e| io::Error::other(e.to_string()))?;
+                    }
+                    Ok(ws)
+                });
+                *self = WsWrapper::DialingEarlyData {
+                    fut,
+                    pending_len: buf.len(),
+                    read_waker: waker,
+                };
+                self.poll_early_data_dial(cx)
+            }
+            WsWrapper::DialingEarlyData { .. } => self.poll_early_data_dial(cx),
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.writer).poll_flush(cx)
+        match &mut *self {
+            WsWrapper::Direct(s) => Pin::new(&mut **s).poll_flush(cx),
+            WsWrapper::PendingEarlyData { .. } => Poll::Ready(Ok(())),
+            WsWrapper::DialingEarlyData { .. } => self.poll_early_data_dial(cx).map_ok(|_| ()),
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.writer).poll_shutdown(cx)
+        match &mut *self {
+            WsWrapper::Direct(s) => Pin::new(&mut **s).poll_shutdown(cx),
+            WsWrapper::PendingEarlyData { .. } | WsWrapper::DialingEarlyData { .. } => Poll::Ready(Ok(())),
+        }
     }
 }
 

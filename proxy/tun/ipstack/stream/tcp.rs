@@ -632,10 +632,13 @@ async fn tcp_main_logic_loop(
 
         let pkt_type = tcb.check_pkt_type(tcp_header, &payload);
 
-        let (state, seq, ack) = { (tcb.get_state(), tcb.get_seq(), tcb.get_ack()) };
-        let (info, len) = (tcp_header_fmt(tcp_header), payload.len());
-        let l_info = format!("local {{ seq: {seq}, ack: {ack} }}");
-        log::trace!("{network_tuple} {state:?}: {l_info} {info}, {pkt_type:?}, len = {len}");
+        let state = tcb.get_state();
+        let len = payload.len();
+        if log::log_enabled!(log::Level::Trace) {
+            let (seq, ack) = (tcb.get_seq(), tcb.get_ack());
+            let info = tcp_header_fmt(tcp_header);
+            log::trace!("{network_tuple} {state:?}: local {{ seq: {seq}, ack: {ack} }} {info}, {pkt_type:?}, len = {len}");
+        }
         if pkt_type == PacketType::Invalid {
             continue;
         }
@@ -661,7 +664,9 @@ async fn tcp_main_logic_loop(
                             if let Some(packet) = tcb.find_inflight_packet(incoming_ack) {
                                 let (s, p) = (packet.seq, packet.payload.clone());
                                 log::debug!(
-                                    "{network_tuple} {state:?}: {l_info}, {pkt_type:?}, retransmission request, seq = {s}, len = {}",
+                                    "{network_tuple} {state:?}: local {{ seq: {}, ack: {} }}, {pkt_type:?}, retransmission request, seq = {s}, len = {}",
+                                    tcb.get_seq(),
+                                    tcb.get_ack(),
                                     p.len()
                                 );
                                 write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, ACK | PSH, Some(s), Some(p))?;
@@ -686,14 +691,22 @@ async fn tcp_main_logic_loop(
                     let s = tcb.get_state();
                     let len = tcb.get_inflight_packets_total_len();
                     if len == 0 {
-                        log::trace!("{network_tuple} {s:?}: {l_info}, {pkt_type:?}, closed by the other side, no upstream data");
+                        log::trace!(
+                            "{network_tuple} {s:?}: local {{ seq: {}, ack: {} }}, {pkt_type:?}, closed by the other side, no upstream data",
+                            tcb.get_seq(),
+                            tcb.get_ack()
+                        );
 
                         write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, ACK | FIN, None, None)?;
                         tcb.increase_seq();
                         tcb.change_state(TcpState::LastAck);
 
                         let s = tcb.get_state();
-                        log::trace!("{network_tuple} {s:?}: {l_info}, {pkt_type:?}, wait the last ack from the other side");
+                        log::trace!(
+                            "{network_tuple} {s:?}: local {{ seq: {}, ack: {} }}, {pkt_type:?}, wait the last ack from the other side",
+                            tcb.get_seq(),
+                            tcb.get_ack()
+                        );
 
                         let up = up_packet_sender.clone();
                         tokio::spawn(task_last_ack(
@@ -727,7 +740,11 @@ async fn tcp_main_logic_loop(
                         write_notify.lock().unwrap().take().map(|w| w.wake_by_ref()).unwrap_or(());
                     }
                 } else {
-                    log::trace!("{network_tuple} {state:?}: {l_info}, {pkt_type:?}, unnormal case, we do nothing here");
+                    log::trace!(
+                        "{network_tuple} {state:?}: local {{ seq: {}, ack: {} }}, {pkt_type:?}, unnormal case, we do nothing here",
+                        tcb.get_seq(),
+                        tcb.get_ack()
+                    );
                 }
             }
             TcpState::CloseWait => {

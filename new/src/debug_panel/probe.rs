@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, lookup_host};
-use tokio::time::timeout;
+use pingora_timeout::timeout;
 
 use rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;

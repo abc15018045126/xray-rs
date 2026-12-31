@@ -302,7 +302,11 @@ impl DefaultDispatcher {
             }
             #[cfg(debug_assertions)]
             let _send0 = std::time::Instant::now();
-            if let Err(e) = outbound_stream.write_all(&initial_payload).await {
+            let init_write_res = match outbound_stream.write_all(&initial_payload).await {
+                Ok(()) => outbound_stream.flush().await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = init_write_res {
                 #[cfg(debug_assertions)]
                 {
                     let err_str = e.to_string();

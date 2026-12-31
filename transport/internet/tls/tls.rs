@@ -119,7 +119,7 @@ impl TlsClient {
     ) -> Result<Self> {
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut provider = rustls::crypto::ring::default_provider();
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
         if !fingerprint.is_empty() { apply_fingerprint(&mut provider, fingerprint); }
         let builder = ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
@@ -155,7 +155,7 @@ impl TlsServer {
         key: rustls_pki_types::PrivateKeyDer<'static>,
         alpn: Vec<Vec<u8>>,
     ) -> Result<Self> {
-        let mut config = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let mut config = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
             .map_err(|e| Error::Protocol(format!("TLS server protocol error: {}", e)))?
             .with_no_client_auth()
@@ -193,9 +193,9 @@ mod tests {
     use super::*;
     #[test]
     fn test_apply_fingerprint_chrome_vs_firefox() {
-        let mut chrome_provider = rustls::crypto::ring::default_provider();
+        let mut chrome_provider = rustls::crypto::aws_lc_rs::default_provider();
         apply_fingerprint(&mut chrome_provider, "chrome");
-        let mut firefox_provider = rustls::crypto::ring::default_provider();
+        let mut firefox_provider = rustls::crypto::aws_lc_rs::default_provider();
         apply_fingerprint(&mut firefox_provider, "firefox");
         let chrome_pos_aes256 = chrome_provider
             .cipher_suites.iter().position(|s| s.suite() == rustls::CipherSuite::TLS13_AES_256_GCM_SHA384).unwrap();

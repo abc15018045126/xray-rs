@@ -35,7 +35,7 @@ pub enum DomainMatcher {
     Domain(String),
     Full(String),
     Substr(String),
-    Regexp(String),
+    Regexp(regex::Regex),
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +83,7 @@ pub struct AppConfig {
     pub remote_doh_host: String,
     pub remote_doh_path: String,
     pub bootstrap_dns: Option<IpAddr>,
+    pub dns_hosts: HashMap<String, IpAddr>,
     pub routing_rules: Vec<RouteRule>,
 }
 
@@ -425,6 +426,7 @@ pub fn parse_json_str(raw: &str, source: &str, config_dir: Option<PathBuf>) -> R
         remote_doh_host: dns_cfg.remote_host,
         remote_doh_path: dns_cfg.remote_path,
         bootstrap_dns: dns_cfg.bootstrap_dns,
+        dns_hosts: dns_cfg.hosts,
         routing_rules,
     })
 }
@@ -441,6 +443,7 @@ struct ParsedDns {
     remote_host: String,
     remote_path: String,
     bootstrap_dns: Option<IpAddr>,
+    hosts: HashMap<String, IpAddr>,
 }
 
 fn parse_dns_config(dns: Option<&serde_json::Value>) -> ParsedDns {
@@ -456,6 +459,7 @@ fn parse_dns_config(dns: Option<&serde_json::Value>) -> ParsedDns {
         remote_host: "dns.google".into(),
         remote_path: "/dns-query".into(),
         bootstrap_dns: None,
+        hosts: HashMap::new(),
     };
 
     let Some(dns_obj) = dns.and_then(|v| v.as_object()) else {
@@ -553,6 +557,7 @@ fn parse_dns_config(dns: Option<&serde_json::Value>) -> ParsedDns {
         }
     }
 
+    out.hosts = hosts_ip;
     out
 }
 
@@ -660,15 +665,7 @@ fn parse_fragment_config(raw: &RawFragmentConfig) -> Option<FragmentConfig> {
 }
 
 fn parse_uuid(s: &str) -> Option<[u8; 16]> {
-    let hex: String = s.chars().filter(|&c| c != '-').collect();
-    if hex.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for i in 0..16 {
-        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
+    uuid::Uuid::parse_str(s.trim()).ok().map(|u| *u.as_bytes())
 }
 
 fn parse_routing_rules(routing: Option<&serde_json::Value>) -> Vec<RouteRule> {
@@ -794,7 +791,9 @@ fn parse_domain_matcher(raw: &str) -> Option<DomainMatcher> {
         return (!d.is_empty()).then_some(DomainMatcher::Full(d));
     }
     if let Some(rest) = s.strip_prefix("regexp:") {
-        return (!rest.is_empty()).then_some(DomainMatcher::Regexp(rest.to_string()));
+        return (!rest.is_empty())
+            .then(|| regex::Regex::new(rest).ok().map(DomainMatcher::Regexp))
+            .flatten();
     }
     if let Some(rest) = s.strip_prefix("ext:") {
         let tag = rest.rsplit(':').next().unwrap_or("").split('@').next().unwrap_or("").trim().to_ascii_lowercase();

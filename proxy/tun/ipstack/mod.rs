@@ -129,6 +129,7 @@ fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let pi = config.packet_information;
     let offset = if pi && cfg!(unix) { 4 } else { 0 };
     let mut buffer = vec![0_u8; config.mtu as usize + offset];
+    let mut tx_buf = Vec::with_capacity(config.mtu as usize + 64);
     let (up_pkt_sender, mut up_pkt_receiver) = mpsc::unbounded_channel::<NetworkPacket>();
 
     tokio::spawn(async move {
@@ -149,7 +150,7 @@ fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     log::debug!("session destroyed: {network_tuple}");
                 }
                 Some(packet) = up_pkt_receiver.recv() => {
-                    process_upstream_recv(packet, &mut device, #[cfg(unix)]pi).await?;
+                    process_upstream_recv(packet, &mut device, &mut tx_buf, #[cfg(unix)]pi).await?;
                 }
             }
         }
@@ -234,22 +235,24 @@ fn create_stream(
 async fn process_upstream_recv<Device: AsyncWrite + Unpin + 'static>(
     up_packet: NetworkPacket,
     device: &mut Device,
+    tx_buf: &mut Vec<u8>,
     #[cfg(unix)] packet_information: bool,
 ) -> Result<()> {
-    #[allow(unused_mut)]
-    let Ok(mut packet_bytes) = up_packet.to_bytes() else {
-        log::warn!("to_bytes error");
-        return Ok(());
-    };
+    tx_buf.clear();
     #[cfg(unix)]
     if packet_information {
+        tx_buf.extend_from_slice(&TUN_FLAGS);
         if up_packet.src_addr().is_ipv4() {
-            packet_bytes.splice(0..0, [TUN_FLAGS, TUN_PROTO_IP4].concat());
+            tx_buf.extend_from_slice(&TUN_PROTO_IP4);
         } else {
-            packet_bytes.splice(0..0, [TUN_FLAGS, TUN_PROTO_IP6].concat());
+            tx_buf.extend_from_slice(&TUN_PROTO_IP6);
         }
     }
-    device.write_all(&packet_bytes).await?;
+    if up_packet.write_into(tx_buf).is_err() {
+        log::warn!("write_into error");
+        return Ok(());
+    }
+    device.write_all(tx_buf).await?;
 
     Ok(())
 }

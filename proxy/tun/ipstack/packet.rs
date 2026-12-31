@@ -111,21 +111,26 @@ impl NetworkPacket {
             tcp: matches!(self.transport, TransportHeader::Tcp(_)),
         }
     }
-    pub fn to_bytes(&self) -> Result<Vec<u8>, IpStackError> {
-        let mut buf = Vec::new();
+    pub fn write_into(&self, buf: &mut Vec<u8>) -> Result<(), IpStackError> {
         match self.ip {
-            IpHeader::Ipv4(ref ip) => ip.write(&mut buf)?,
-            IpHeader::Ipv6(ref ip) => ip.write(&mut buf)?,
+            IpHeader::Ipv4(ref ip) => ip.write(buf)?,
+            IpHeader::Ipv6(ref ip) => ip.write(buf)?,
         }
         match self.transport {
-            TransportHeader::Tcp(ref h) => h.write(&mut buf)?,
-            TransportHeader::Udp(ref h) => h.write(&mut buf)?,
+            TransportHeader::Tcp(ref h) => h.write(buf)?,
+            TransportHeader::Udp(ref h) => h.write(buf)?,
             _ => {}
         };
 
         if let Some(payload) = &self.payload {
             buf.extend_from_slice(payload);
         }
+        Ok(())
+    }
+    pub fn to_bytes(&self) -> Result<Vec<u8>, IpStackError> {
+        let plen = self.payload.as_ref().map_or(0, Vec::len);
+        let mut buf = Vec::with_capacity(64 + plen);
+        self.write_into(&mut buf)?;
         Ok(buf)
     }
     pub fn ttl(&self) -> u8 {

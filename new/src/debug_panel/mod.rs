@@ -4,7 +4,11 @@ pub mod probe;
 pub mod resources;
 pub mod server;
 
-use std::sync::OnceLock;
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use capture::{CaptureStatus, Direction, PacketCaptureStore};
@@ -20,6 +24,104 @@ static METRICS: OnceLock<DebugMetricsStore> = OnceLock::new();
 static RESOURCES: OnceLock<ResourceMonitor> = OnceLock::new();
 static CAPTURE: OnceLock<PacketCaptureStore> = OnceLock::new();
 static SERVER_STARTED: AtomicBool = AtomicBool::new(false);
+
+const MAX_LOG_RING: usize = 500;
+const MAX_LOG_FILE_BYTES: u64 = 1024 * 1024;
+
+struct DebugLogStore {
+    ring: VecDeque<String>,
+    file: Option<File>,
+    file_path: PathBuf,
+    written_bytes: u64,
+}
+
+static DEBUG_LOGS: OnceLock<Mutex<DebugLogStore>> = OnceLock::new();
+
+fn debug_logs() -> &'static Mutex<DebugLogStore> {
+    DEBUG_LOGS.get_or_init(|| {
+        let file_path = std::env::temp_dir().join("xray-rs-debug.log");
+        let existing_len = std::fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+        if existing_len >= MAX_LOG_FILE_BYTES {
+            let prev = std::env::temp_dir().join("xray-rs-debug.prev.log");
+            let _ = std::fs::rename(&file_path, &prev);
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&file_path)
+            .ok();
+        let mut written_bytes = std::fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+        if let Some(ref mut f) = file {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let banner = format!("=== XRAY-RS DEBUG START pid={} unix={} ===\n", std::process::id(), ts);
+            if f.write_all(banner.as_bytes()).is_ok() {
+                let _ = f.flush();
+                written_bytes += banner.len() as u64;
+            }
+        }
+        Mutex::new(DebugLogStore {
+            ring: VecDeque::with_capacity(MAX_LOG_RING),
+            file,
+            file_path,
+            written_bytes,
+        })
+    })
+}
+
+pub fn record_log(line: &str) {
+    let Ok(mut store) = debug_logs().lock() else {
+        return;
+    };
+    if store.ring.len() >= MAX_LOG_RING {
+        store.ring.pop_front();
+    }
+    store.ring.push_back(line.to_string());
+
+    if store.written_bytes >= MAX_LOG_FILE_BYTES {
+        store.file = None;
+        let prev = std::env::temp_dir().join("xray-rs-debug.prev.log");
+        let _ = std::fs::rename(&store.file_path, &prev);
+        store.file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&store.file_path)
+            .ok();
+        store.written_bytes = 0;
+    }
+    if let Some(ref mut f) = store.file
+        && writeln!(f, "{line}").is_ok()
+    {
+        let _ = f.flush();
+        store.written_bytes += (line.len() + 1) as u64;
+    }
+}
+
+pub fn recent_logs(filter: Option<&str>, limit: usize) -> (String, Vec<String>) {
+    let Ok(store) = debug_logs().lock() else {
+        return (String::new(), Vec::new());
+    };
+    let path = store.file_path.to_string_lossy().into_owned();
+    let f_lower = filter.map(|s| s.to_ascii_lowercase());
+    let mut lines: Vec<String> = store
+        .ring
+        .iter()
+        .rev()
+        .filter(|l| {
+            f_lower
+                .as_deref()
+                .map(|kw| l.to_ascii_lowercase().contains(kw))
+                .unwrap_or(true)
+        })
+        .take(limit)
+        .cloned()
+        .collect();
+    lines.reverse();
+    (path, lines)
+}
 
 pub fn metrics() -> &'static DebugMetricsStore {
     METRICS.get_or_init(DebugMetricsStore::new)

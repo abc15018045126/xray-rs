@@ -14,6 +14,7 @@ pub struct AiSummary {
     pub resources: ResourceSnapshot,
     pub bypass: DirectBypassConfig,
     pub capture: CaptureStatus,
+    pub mesh: crate::mesh::MeshSnapshot,
     pub totals: TotalsSummary,
     pub sites: Vec<SiteMetrics>,
     pub recent_probes: Vec<DirectProbeResult>,
@@ -76,6 +77,7 @@ pub fn spawn_server(bind_addr: String) -> tokio::task::JoinHandle<()> {
 async fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
     let mut buf = vec![0u8; 16384];
     let mut read_len = 0usize;
+    let mut parsed: Option<(usize, String, String, usize)> = None;
 
     loop {
         let n = stream.read(&mut buf[read_len..]).await?;
@@ -83,29 +85,43 @@ async fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
             break;
         }
         read_len += n;
-        if let Some(hdr_end) = find_header_end(&buf[..read_len]) {
-            let content_len = parse_content_length(&buf[..hdr_end]);
-            if read_len >= hdr_end + content_len || read_len >= buf.len() {
-                break;
+        if parsed.is_none() {
+            let mut headers = [httparse::EMPTY_HEADER; 64];
+            let mut req = httparse::Request::new(&mut headers);
+            match req.parse(&buf[..read_len]) {
+                Ok(httparse::Status::Complete(hdr_end)) => {
+                    let content_len = req
+                        .headers
+                        .iter()
+                        .find(|h| h.name.eq_ignore_ascii_case("content-length"))
+                        .and_then(|h| std::str::from_utf8(h.value).ok())
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    parsed = Some((
+                        hdr_end,
+                        req.method.unwrap_or("GET").to_string(),
+                        req.path.unwrap_or("/").to_string(),
+                        content_len,
+                    ));
+                }
+                Ok(httparse::Status::Partial) => {}
+                Err(_) => return Ok(()),
             }
+        }
+        if let Some((hdr_end, _, _, content_len)) = parsed
+            && read_len >= hdr_end + content_len
+        {
+            break;
         }
         if read_len >= buf.len() {
             break;
         }
     }
 
-    if read_len == 0 {
+    let Some((hdr_end, method, full_target, _)) = parsed else {
         return Ok(());
-    }
-
-    let hdr_end = find_header_end(&buf[..read_len]).unwrap_or(read_len);
-    let header_str = String::from_utf8_lossy(&buf[..hdr_end]);
+    };
     let body_bytes = &buf[hdr_end..read_len];
-
-    let first_line = header_str.lines().next().unwrap_or("");
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let full_target = parts.next().unwrap_or("/");
 
     if method == "OPTIONS" {
         write_response(&mut stream, "204 No Content", "text/plain", b"").await?;
@@ -114,11 +130,11 @@ async fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
 
     let (path, query_str) = match full_target.split_once('?') {
         Some((p, q)) => (p, q),
-        None => (full_target, ""),
+        None => (full_target.as_str(), ""),
     };
     let query = parse_query(query_str);
 
-    let (status, content_type, resp_body) = route(method, path, &query, body_bytes).await;
+    let (status, content_type, resp_body) = route(&method, path, &query, body_bytes).await;
     write_response(&mut stream, status, content_type, &resp_body).await
 }
 
@@ -133,7 +149,9 @@ async fn route(
             let help = serde_json::json!({
                 "name": "xray-rs Debug & AI Telemetry API (debug_assertions only)",
                 "endpoints": {
-                    "GET /ai/summary": "Full snapshot (CPU, Mem, bypass state, totals, per-site connections/reuse/ms, recent probes). Add ?format=text for compact plain text.",
+                    "GET /ai/summary": "Full snapshot (CPU, Mem, bypass state, mesh peers, totals, per-site connections/reuse/ms, recent probes). Add ?format=text for compact plain text.",
+                    "GET /ai/mesh": "Virtual LAN mesh state (hub status, local vip/name/port/addrs, online peers with direct/CF state). Optional ?format=text.",
+                    "GET /ai/logs": "Recent core log lines (ring buffer of last 500 lines; also persisted to %TEMP%/xray-rs-debug.log). Optional ?limit=200&filter=<substr>&format=text.",
                     "GET /ai/sites": "Per-website connection stats (established, reused, active, reuse_rate_pct, connect_ms, traffic_features). Optional ?host=<substr>.",
                     "GET /ai/pageloads": "Per-website page open/load timing bursts (root site, first_connect_ms, first_byte_ms, load_time_ms, conn_count, failed_count, downlink_bytes). Optional ?host=<substr>&format=text.",
                     "GET /ai/traces": "Per-connection step-by-step waterfall trace (Sniff -> Route -> TCP -> TLS -> WS -> Send First Packet -> TTFB) with exact offset_ms & duration_ms. Optional ?host=<substr>&limit=50&format=text.",
@@ -164,6 +182,65 @@ async fn route(
                 ("200 OK", "text/plain; charset=utf-8", text.into_bytes())
             } else {
                 json_ok(&summary)
+            }
+        }
+
+        ("GET", "/ai/mesh") => {
+            if let Some(raw) = query.get("mode")
+                && let Some(mode) = crate::mesh::MeshRouteMode::parse(raw)
+            {
+                crate::mesh::set_route_mode(mode);
+            }
+            let m = crate::mesh::snapshot();
+            if query.get("format").map(|s| s.as_str()) == Some("text") {
+                let text = format_mesh_text(&m);
+                ("200 OK", "text/plain; charset=utf-8", text.into_bytes())
+            } else {
+                json_ok(&m)
+            }
+        }
+
+        ("POST", "/ai/mesh_mode") => {
+            let mode_str = query.get("mode").cloned().or_else(|| {
+                serde_json::from_slice::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|v| v.get("mode").and_then(|m| m.as_str()).map(str::to_string))
+            });
+            if let Some(raw) = mode_str
+                && let Some(mode) = crate::mesh::MeshRouteMode::parse(&raw)
+            {
+                crate::mesh::set_route_mode(mode);
+                json_ok(&crate::mesh::snapshot())
+            } else {
+                (
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    br#"{"error":"invalid mode, expected auto | direct | cf"}"#.to_vec(),
+                )
+            }
+        }
+
+        ("GET", "/ai/logs") => {
+            let limit = query
+                .get("limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(200)
+                .clamp(1, 500);
+            let filter = query.get("filter").map(|s| s.as_str()).filter(|s| !s.is_empty());
+            let (file_path, lines) = crate::debug_panel::recent_logs(filter, limit);
+            if query.get("format").map(|s| s.as_str()) == Some("text") {
+                let mut out = format!("LOG FILE: {file_path} (showing {} lines)\n", lines.len());
+                for l in &lines {
+                    out.push_str(l);
+                    out.push('\n');
+                }
+                ("200 OK", "text/plain; charset=utf-8", out.into_bytes())
+            } else {
+                json_ok(&serde_json::json!({
+                    "file": file_path,
+                    "count": lines.len(),
+                    "lines": lines,
+                }))
             }
         }
 
@@ -579,10 +656,31 @@ fn build_summary() -> AiSummary {
         resources: res,
         bypass,
         capture: cap,
+        mesh: crate::mesh::snapshot(),
         totals,
         sites,
         recent_probes,
     }
+}
+
+fn format_mesh_text(m: &crate::mesh::MeshSnapshot) -> String {
+    let mut out = format!(
+        "MESH: hub={} self={} ({}.mesh id={} port={}) local_addrs={:?} peers={}\n",
+        if m.hub_connected { "connected" } else { "offline" },
+        m.vip,
+        m.name,
+        m.id,
+        m.listen_port,
+        m.local_addrs,
+        m.peers.len()
+    );
+    for p in &m.peers {
+        out.push_str(&format!(
+            "  - {} ({}.mesh id={}) state={} port={} addrs={:?}\n",
+            p.vip, p.name, p.id, p.direct_state, p.port, p.addrs
+        ));
+    }
+    out
 }
 
 fn format_summary_text(s: &AiSummary) -> String {
@@ -613,6 +711,7 @@ fn format_summary_text(s: &AiSummary) -> String {
         s.capture.size_buckets.medium_512_1400,
         s.capture.size_buckets.large_gt_1400,
     ));
+    out.push_str(&format_mesh_text(&s.mesh));
     out.push_str(&format!(
         "TOTALS: sites={} new={} reused={} ({:.1}%) active={} failed={} avg_ms={:.2}ms bypassed={} proxied={}\n",
         s.totals.total_sites,
@@ -678,25 +777,6 @@ async fn write_response(
         stream.write_all(body).await?;
     }
     stream.flush().await
-}
-
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| i + 4)
-}
-
-fn parse_content_length(header_bytes: &[u8]) -> usize {
-    let text = String::from_utf8_lossy(header_bytes);
-    for line in text.lines() {
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-            && let Ok(n) = v.trim().parse::<usize>()
-        {
-            return n;
-        }
-    }
-    0
 }
 
 fn parse_query(q: &str) -> HashMap<String, String> {

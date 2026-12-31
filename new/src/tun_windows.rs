@@ -3,8 +3,9 @@ use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, M
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{
-    HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr,
-    Ipv6Address, Ipv6Packet, Ipv6Repr, TcpPacket, UdpPacket, UdpRepr,
+    HardwareAddress, Icmpv4DstUnreachable, Icmpv4Packet, Icmpv4Repr, Icmpv6DstUnreachable,
+    Icmpv6Packet, Icmpv6Repr, IpAddress, IpCidr, IpEndpoint, IpProtocol, Ipv4Address, Ipv4Packet,
+    Ipv4Repr, Ipv6Address, Ipv6Packet, Ipv6Repr, TcpPacket, UdpPacket, UdpRepr,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -13,13 +14,101 @@ use std::pin::Pin;
 #[cfg(windows)]
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc};
 
 const TCP_BUF_SIZE: usize = 512 * 1024;
+const TCP_SOCK_POOL_CAP: usize = 32;
+const CTRL_DEQUE_POOL_CAP: usize = 64;
+const CTRL_DEQUE_MAX_CAP: usize = 256 * 1024;
+const PKT_POOL_CAP: usize = 256;
+const PKT_POOL_MAX_BUF: usize = 2048;
+
+static PKT_POOL: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
+
+fn pkt_pool() -> &'static Mutex<Vec<Vec<u8>>> {
+    PKT_POOL.get_or_init(|| Mutex::new(Vec::with_capacity(PKT_POOL_CAP)))
+}
+
+fn alloc_pkt_from_slice(src: &[u8]) -> Vec<u8> {
+    if let Ok(mut pool) = pkt_pool().lock()
+        && let Some(mut buf) = pool.pop()
+    {
+        buf.clear();
+        buf.extend_from_slice(src);
+        return buf;
+    }
+    src.to_vec()
+}
+
+fn alloc_pkt_zeroed(len: usize) -> Vec<u8> {
+    if let Ok(mut pool) = pkt_pool().lock()
+        && let Some(mut buf) = pool.pop()
+    {
+        buf.clear();
+        buf.resize(len, 0);
+        return buf;
+    }
+    vec![0u8; len]
+}
+
+fn recycle_pkt_buf(mut buf: Vec<u8>) {
+    if buf.capacity() <= PKT_POOL_MAX_BUF
+        && let Ok(mut pool) = pkt_pool().lock()
+        && pool.len() < PKT_POOL_CAP
+    {
+        buf.clear();
+        pool.push(buf);
+    }
+}
+
+struct TunPools {
+    idle_sockets: Vec<TcpSocket<'static>>,
+    idle_deques: Vec<VecDeque<u8>>,
+    remove_buf: Vec<SocketHandle>,
+}
+
+impl TunPools {
+    fn new() -> Self {
+        Self {
+            idle_sockets: Vec::with_capacity(TCP_SOCK_POOL_CAP),
+            idle_deques: Vec::with_capacity(CTRL_DEQUE_POOL_CAP),
+            remove_buf: Vec::with_capacity(16),
+        }
+    }
+
+    fn take_socket(&mut self) -> TcpSocket<'static> {
+        self.idle_sockets.pop().unwrap_or_else(|| {
+            TcpSocket::new(
+                TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]),
+                TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]),
+            )
+        })
+    }
+
+    fn recycle_socket(&mut self, mut sock: TcpSocket<'static>) {
+        if self.idle_sockets.len() < TCP_SOCK_POOL_CAP {
+            sock.abort();
+            self.idle_sockets.push(sock);
+        }
+    }
+
+    fn take_deque(&mut self) -> VecDeque<u8> {
+        self.idle_deques.pop().unwrap_or_default()
+    }
+
+    fn recycle_deque(&mut self, mut dq: VecDeque<u8>) {
+        if dq.capacity() > 0 && dq.capacity() <= CTRL_DEQUE_MAX_CAP && self.idle_deques.len() < CTRL_DEQUE_POOL_CAP {
+            dq.clear();
+            self.idle_deques.push(dq);
+        }
+    }
+}
+
+type ConnEntry = (Option<(SocketAddr, SocketAddr)>, Arc<AtomicBool>, Arc<Mutex<TcpCtrl>>);
 
 #[cfg(windows)]
 static PHYSICAL_IFACE_INDEX: AtomicU32 = AtomicU32::new(0);
@@ -40,8 +129,7 @@ pub fn is_ipv6_only() -> bool {
 
 #[cfg(windows)]
 fn detect_physical_interface() -> Option<(u32, String, Option<Ipv4Addr>, Option<Ipv6Addr>)> {
-    use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
-    let ifaces = NetworkInterface::show().ok()?;
+    let ifaces = xray_rs_window::list_adapters().ok()?;
     let tun_name_lower = crate::config::global().tun_name.to_ascii_lowercase();
     let mut candidates: Vec<(u32, String, Option<Ipv4Addr>, Option<Ipv6Addr>)> = ifaces
         .into_iter()
@@ -54,17 +142,17 @@ fn detect_physical_interface() -> Option<(u32, String, Option<Ipv4Addr>, Option<
             {
                 return None;
             }
-            let v4 = i.addr.iter().find_map(|a| match a {
-                Addr::V4(v4) if !v4.ip.is_loopback() && !v4.ip.is_link_local() && !v4.ip.is_unspecified() => Some(v4.ip),
+            let v4 = i.ips.iter().find_map(|a| match *a {
+                IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() => Some(ip),
                 _ => None,
             });
-            let v6 = i.addr.iter().find_map(|a| match a {
-                Addr::V6(v6)
-                    if !v6.ip.is_loopback()
-                        && !v6.ip.is_unspecified()
-                        && (v6.ip.segments()[0] & 0xffc0) != 0xfe80 =>
+            let v6 = i.ips.iter().find_map(|a| match *a {
+                IpAddr::V6(ip)
+                    if !ip.is_loopback()
+                        && !ip.is_unspecified()
+                        && (ip.segments()[0] & 0xffc0) != 0xfe80 =>
                 {
-                    Some(v6.ip)
+                    Some(ip)
                 }
                 _ => None,
             });
@@ -74,6 +162,125 @@ fn detect_physical_interface() -> Option<(u32, String, Option<Ipv4Addr>, Option<
     let pref = ["Ethernet", "以太网", "Wi-Fi", "WLAN"];
     candidates.sort_by_key(|(_, name, _, _)| pref.iter().position(|k| name.contains(k)).unwrap_or(usize::MAX));
     candidates.into_iter().next()
+}
+
+#[cfg(windows)]
+pub fn detect_physical_direct_ips() -> Vec<IpAddr> {
+    let Ok(ifaces) = xray_rs_window::list_adapters() else {
+        return Vec::new();
+    };
+    let tun_name_lower = crate::config::global().tun_name.to_ascii_lowercase();
+    let mut ips = Vec::new();
+    for i in ifaces {
+        let lower = i.name.to_ascii_lowercase();
+        if lower.contains("wintun")
+            || lower.contains("xraymin")
+            || lower.contains("tun")
+            || lower == tun_name_lower
+            || !i.mac.iter().any(|&b| b != 0)
+        {
+            continue;
+        }
+        for a in i.ips {
+            match a {
+                IpAddr::V4(ip) if ip.is_private() && !ip.is_loopback() && !ip.is_link_local() => {
+                    let ip = IpAddr::V4(ip);
+                    if !ips.contains(&ip) {
+                        ips.push(ip);
+                    }
+                }
+                IpAddr::V6(ip)
+                    if !ip.is_loopback()
+                        && !ip.is_unspecified()
+                        && !ip.is_multicast()
+                        && (ip.segments()[0] & 0xffc0) != 0xfe80 =>
+                {
+                    let ip = IpAddr::V6(ip);
+                    if !ips.contains(&ip) {
+                        ips.push(ip);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    ips
+}
+
+#[cfg(not(windows))]
+pub fn detect_physical_direct_ips() -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    for (bind_s, probe_s, domain) in [
+        ("0.0.0.0:0", "223.5.5.5:80", socket2::Domain::IPV4),
+        ("[::]:0", "[2400:3200::1]:80", socket2::Domain::IPV6),
+    ] {
+        let Ok(sock) = socket2::Socket::new(domain, socket2::Type::DGRAM, None) else {
+            continue;
+        };
+        if bind_physical_interface(&sock, domain).is_err() {
+            continue;
+        }
+        let Ok(ba) = bind_s.parse::<SocketAddr>() else { continue; };
+        let Ok(pa) = probe_s.parse::<SocketAddr>() else { continue; };
+        if sock.bind(&ba.into()).is_ok()
+            && sock.connect(&pa.into()).is_ok()
+            && let Ok(local) = sock.local_addr()
+            && let Some(sa) = local.as_socket()
+        {
+            let ok = match sa.ip() {
+                IpAddr::V4(v4) => v4.is_private(),
+                IpAddr::V6(v6) => {
+                    !v6.is_loopback()
+                        && !v6.is_unspecified()
+                        && !v6.is_multicast()
+                        && (v6.segments()[0] & 0xffc0) != 0xfe80
+                }
+            };
+            if ok && !ips.contains(&sa.ip()) {
+                ips.push(sa.ip());
+            }
+        }
+    }
+    ips
+}
+
+#[cfg(windows)]
+pub fn detect_used_v4_prefixes() -> Vec<[u8; 3]> {
+    let Ok(ifaces) = xray_rs_window::list_adapters() else {
+        return Vec::new();
+    };
+    let tun_name_lower = crate::config::global().tun_name.to_ascii_lowercase();
+    let mut out = Vec::new();
+    for i in ifaces {
+        let lower = i.name.to_ascii_lowercase();
+        if lower.contains("wintun") || lower.contains("xraymin") || lower == tun_name_lower {
+            continue;
+        }
+        for a in i.ips {
+            if let IpAddr::V4(ip) = a {
+                let o = ip.octets();
+                let p = [o[0], o[1], o[2]];
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn detect_used_v4_prefixes() -> Vec<[u8; 3]> {
+    detect_physical_direct_ips()
+        .into_iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                Some([o[0], o[1], o[2]])
+            }
+            IpAddr::V6(_) => None,
+        })
+        .collect()
 }
 
 #[cfg(windows)]
@@ -154,7 +361,7 @@ impl TunHandle {
         #[cfg(windows)]
         {
             if let Some(t) = self.write_task {
-                let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
+                let _ = pingora_timeout::timeout(Duration::from_secs(2), t).await;
             }
             let next_hop_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
             for r in ["0.0.0.0/1", "128.0.0.0/1"] {
@@ -196,6 +403,12 @@ pub async fn start_tun() -> io::Result<TunHandle> {
         .parse()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid IPv4 TUN gateway"))?;
     xray_rs_window::add_unicast_ip_address(idx, gw)?;
+    if let Ok(mesh_cidr) = format!("{}/24", crate::mesh::my_vip()).parse::<ipnet::IpNet>() {
+        match xray_rs_window::add_unicast_ip_address(idx, mesh_cidr) {
+            Ok(_) => crate::log_line(format!("TUN Mesh LAN addr {mesh_cidr} via idx={idx}: ok")),
+            Err(e) => crate::log_line(format!("TUN Mesh LAN addr {mesh_cidr} via idx={idx} FAILED: {e}")),
+        }
+    }
     if let Ok(gw_v6) = cfg.tun_gateway_v6.parse::<ipnet::IpNet>()
         && let Err(e) = xray_rs_window::add_unicast_ip_address(idx, gw_v6)
     {
@@ -245,7 +458,7 @@ pub async fn start_tun() -> io::Result<TunHandle> {
                 let mut got = false;
                 while let Ok(Some(pkt)) = read_session.receive_packet() {
                     got = true;
-                    if in_tx.blocking_send(pkt.to_vec()).is_err() {
+                    if in_tx.blocking_send(alloc_pkt_from_slice(&pkt)).is_err() {
                         return;
                     }
                 }
@@ -270,6 +483,7 @@ pub async fn start_tun() -> io::Result<TunHandle> {
                         send_pkt.copy_from_slice(&data);
                         write_session.send_packet(send_pkt);
                     }
+                    recycle_pkt_buf(data);
                 }
             }
         }
@@ -312,7 +526,7 @@ where
                 res = reader.read(&mut buf) => match res {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if in_tx.send(buf[..n].to_vec()).await.is_err() {
+                        if in_tx.send(alloc_pkt_from_slice(&buf[..n])).await.is_err() {
                             break;
                         }
                     }
@@ -333,6 +547,7 @@ where
                     if writer.write_all(&data).await.is_err() {
                         break;
                     }
+                    recycle_pkt_buf(data);
                 }
             }
         }
@@ -349,8 +564,7 @@ pub async fn start_tun() -> io::Result<TunHandle> {
 
 #[cfg(windows)]
 fn find_iface_index(name: &str) -> Option<u32> {
-    use network_interface::{NetworkInterface, NetworkInterfaceConfig};
-    NetworkInterface::show()
+    xray_rs_window::list_adapters()
         .ok()?
         .into_iter()
         .find(|i| i.name == name)
@@ -387,7 +601,8 @@ fn spawn_stack(
         let _ = iface.routes_mut().add_default_ipv6_route(Ipv6Address::new(0, 0, 0, 0, 0, 0, 0, 1));
 
         let mut sockets = SocketSet::new(Vec::new());
-        let mut conns: HashMap<SocketHandle, (Option<(SocketAddr, SocketAddr)>, Arc<Mutex<TcpCtrl>>)> = HashMap::new();
+        let mut pools = TunPools::new();
+        let mut conns: HashMap<SocketHandle, ConnEntry> = HashMap::new();
         let mut active_flows: std::collections::HashSet<(SocketAddr, SocketAddr)> = std::collections::HashSet::new();
         let mut scratch = vec![0u8; 64 * 1024];
 
@@ -397,8 +612,9 @@ fn spawn_stack(
             }
             let ts = now_smol(start);
             iface.poll(ts, &mut device, &mut sockets);
-            sync_tcp_conns(&mut sockets, &mut conns, &mut active_flows, &mut scratch, &wake_task);
-            iface.poll(ts, &mut device, &mut sockets);
+            if sync_tcp_conns(&mut sockets, &mut pools, &mut conns, &mut active_flows, &mut scratch, &wake_task) {
+                iface.poll(ts, &mut device, &mut sockets);
+            }
 
             let delay = iface
                 .poll_delay(ts, &sockets)
@@ -411,10 +627,10 @@ fn spawn_stack(
                 _ = wake_task.notified() => {}
                 pkt = in_rx.recv() => {
                     let Some(first) = pkt else { break; };
-                    handle_inbound_ip(first, &mut device, &mut sockets, &mut conns, &mut active_flows, &out_tx, &wake_task);
+                    handle_inbound_ip(first, &mut device, &mut sockets, &mut pools, &mut conns, &mut active_flows, &out_tx, &wake_task);
                     for _ in 0..63 {
                         match in_rx.try_recv() {
-                            Ok(next) => handle_inbound_ip(next, &mut device, &mut sockets, &mut conns, &mut active_flows, &out_tx, &wake_task),
+                            Ok(next) => handle_inbound_ip(next, &mut device, &mut sockets, &mut pools, &mut conns, &mut active_flows, &out_tx, &wake_task),
                             Err(_) => break,
                         }
                     }
@@ -438,17 +654,22 @@ fn handle_inbound_ip(
     pkt: Vec<u8>,
     device: &mut VirtualDevice,
     sockets: &mut SocketSet<'static>,
-    conns: &mut HashMap<SocketHandle, (Option<(SocketAddr, SocketAddr)>, Arc<Mutex<TcpCtrl>>)>,
+    pools: &mut TunPools,
+    conns: &mut HashMap<SocketHandle, ConnEntry>,
     active_flows: &mut std::collections::HashSet<(SocketAddr, SocketAddr)>,
     out_tx: &mpsc::UnboundedSender<Vec<u8>>,
     wake: &Arc<Notify>,
 ) {
     if pkt.is_empty() {
+        recycle_pkt_buf(pkt);
         return;
     }
     let (src_ip, dst_ip, dst_ep_ip, proto, payload) = match pkt[0] >> 4 {
         4 => {
-            let Ok(ip) = Ipv4Packet::new_checked(&pkt) else { return; };
+            let Ok(ip) = Ipv4Packet::new_checked(&pkt) else {
+                recycle_pkt_buf(pkt);
+                return;
+            };
             (
                 IpAddr::V4(Ipv4Addr::from(ip.src_addr().octets())),
                 IpAddr::V4(Ipv4Addr::from(ip.dst_addr().octets())),
@@ -458,7 +679,10 @@ fn handle_inbound_ip(
             )
         }
         6 => {
-            let Ok(ip) = Ipv6Packet::new_checked(&pkt) else { return; };
+            let Ok(ip) = Ipv6Packet::new_checked(&pkt) else {
+                recycle_pkt_buf(pkt);
+                return;
+            };
             (
                 IpAddr::V6(Ipv6Addr::from(ip.src_addr().octets())),
                 IpAddr::V6(Ipv6Addr::from(ip.dst_addr().octets())),
@@ -467,9 +691,13 @@ fn handle_inbound_ip(
                 ip.payload(),
             )
         }
-        _ => return,
+        _ => {
+            recycle_pkt_buf(pkt);
+            return;
+        }
     };
     if should_drop_tun_addr(src_ip, dst_ip) {
+        recycle_pkt_buf(pkt);
         return;
     }
     match proto {
@@ -478,26 +706,37 @@ fn handle_inbound_ip(
                 && tcp.syn()
                 && !tcp.ack()
             {
-                let flow = (SocketAddr::new(src_ip, tcp.src_port()), SocketAddr::new(dst_ip, tcp.dst_port()));
-                if active_flows.insert(flow) {
-                    spawn_tcp_conn(IpEndpoint::new(dst_ep_ip, tcp.dst_port()), flow, sockets, conns, wake);
+                if !crate::mesh::is_mesh_ip(dst_ip) || crate::mesh::is_reachable_mesh_ip(dst_ip) {
+                    let flow = (SocketAddr::new(src_ip, tcp.src_port()), SocketAddr::new(dst_ip, tcp.dst_port()));
+                    if active_flows.insert(flow) {
+                        spawn_tcp_conn(IpEndpoint::new(dst_ep_ip, tcp.dst_port()), flow, sockets, pools, conns, wake);
+                    }
                 }
             }
             device.rx_queue.push_back(pkt);
         }
         IpProtocol::Udp => {
-            if let Ok(udp) = UdpPacket::new_checked(payload)
-                && udp.dst_port() == 53
-            {
-                let src = SocketAddr::new(src_ip, udp.src_port());
-                let dst = SocketAddr::new(dst_ip, udp.dst_port());
-                let query = udp.payload().to_vec();
-                let tx = out_tx.clone();
-                tokio::spawn(async move { forward_dns_doh(query, src, dst, tx).await });
+            if let Ok(udp) = UdpPacket::new_checked(payload) {
+                if udp.dst_port() == 53 {
+                    let src = SocketAddr::new(src_ip, udp.src_port());
+                    let dst = SocketAddr::new(dst_ip, udp.dst_port());
+                    let query = alloc_pkt_from_slice(udp.payload());
+                    let tx = out_tx.clone();
+                    tokio::spawn(async move { forward_dns_doh(query, src, dst, tx).await });
+                } else if let Some(icmp) = build_icmp_port_unreachable(&pkt) {
+                    let _ = out_tx.send(icmp);
+                }
+            }
+            recycle_pkt_buf(pkt);
+        }
+        IpProtocol::Icmp | IpProtocol::Icmpv6 => {
+            if !crate::mesh::is_mesh_ip(dst_ip) || crate::mesh::is_reachable_mesh_ip(dst_ip) {
+                device.rx_queue.push_back(pkt);
+            } else {
+                recycle_pkt_buf(pkt);
             }
         }
-        IpProtocol::Icmp | IpProtocol::Icmpv6 => device.rx_queue.push_back(pkt),
-        _ => {}
+        _ => recycle_pkt_buf(pkt),
     }
 }
 
@@ -512,28 +751,29 @@ fn spawn_tcp_conn(
     listen_ep: IpEndpoint,
     flow: (SocketAddr, SocketAddr),
     sockets: &mut SocketSet<'static>,
-    conns: &mut HashMap<SocketHandle, (Option<(SocketAddr, SocketAddr)>, Arc<Mutex<TcpCtrl>>)>,
+    pools: &mut TunPools,
+    conns: &mut HashMap<SocketHandle, ConnEntry>,
     wake: &Arc<Notify>,
 ) {
     if crate::is_server_ip(flow.1.ip()) {
         return;
     }
-    let mut sock = TcpSocket::new(
-        TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]),
-        TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]),
-    );
+    let mut sock = pools.take_socket();
     sock.set_nagle_enabled(false);
     sock.set_ack_delay(None);
     sock.set_keep_alive(Some(SmolDuration::from_secs(30)));
     sock.set_timeout(Some(SmolDuration::from_secs(60)));
     if sock.listen(listen_ep).is_err() {
+        pools.recycle_socket(sock);
         return;
     }
     let handle = sockets.add(sock);
-    let ctrl = Arc::new(Mutex::new(TcpCtrl::new()));
-    conns.insert(handle, (Some(flow), ctrl.clone()));
+    let dirty = Arc::new(AtomicBool::new(true));
+    let ctrl = Arc::new(Mutex::new(TcpCtrl::with_deques(pools.take_deque(), pools.take_deque())));
+    conns.insert(handle, (Some(flow), dirty.clone(), ctrl.clone()));
     let stream = VirtualTcpStream {
         ctrl,
+        dirty,
         wake: wake.clone(),
     };
     let dest = flow.1;
@@ -544,28 +784,38 @@ fn spawn_tcp_conn(
 
 fn sync_tcp_conns(
     sockets: &mut SocketSet<'static>,
-    conns: &mut HashMap<SocketHandle, (Option<(SocketAddr, SocketAddr)>, Arc<Mutex<TcpCtrl>>)>,
+    pools: &mut TunPools,
+    conns: &mut HashMap<SocketHandle, ConnEntry>,
     active_flows: &mut std::collections::HashSet<(SocketAddr, SocketAddr)>,
     scratch: &mut [u8],
     wake: &Arc<Notify>,
-) {
-    let mut remove = Vec::new();
-    for (&handle, (_, lock)) in conns.iter() {
+) -> bool {
+    let mut tx_activity = false;
+    pools.remove_buf.clear();
+    for (&handle, (_, dirty, lock)) in conns.iter() {
         let sock = sockets.get_mut::<TcpSocket>(handle);
+        let is_dirty = dirty.swap(false, Ordering::AcqRel);
+        let can_recv = sock.can_recv();
+        let state = sock.state();
+        if !is_dirty && !can_recv && state == TcpState::Established {
+            continue;
+        }
         let Ok(mut ctrl) = lock.lock() else { continue; };
 
         if ctrl.dropped {
-            if ctrl.aborted || sock.state() == TcpState::Closed {
-                remove.push(handle);
+            if ctrl.aborted || state == TcpState::Closed {
+                pools.remove_buf.push(handle);
             } else {
                 sock.abort();
                 ctrl.aborted = true;
+                tx_activity = true;
+                dirty.store(true, Ordering::Release);
                 wake.notify_one();
             }
             continue;
         }
 
-        if sock.can_recv() {
+        if can_recv {
             let space = TCP_BUF_SIZE.saturating_sub(ctrl.rx.len());
             if space > 0 {
                 let lim = space.min(scratch.len());
@@ -573,13 +823,14 @@ fn sync_tcp_conns(
                     && n > 0
                 {
                     ctrl.rx.extend(&scratch[..n]);
+                    tx_activity = true;
                     if let Some(w) = ctrl.rx_waker.take() {
                         w.wake();
                     }
                 }
             }
         } else if matches!(
-            sock.state(),
+            state,
             TcpState::CloseWait | TcpState::Closing | TcpState::LastAck | TcpState::TimeWait | TcpState::Closed
         ) && !ctrl.rx_eof
         {
@@ -598,18 +849,23 @@ fn sync_tcp_conns(
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     ctrl.tx.drain(..n);
+                    tx_activity = true;
                     if let Some(w) = ctrl.tx_waker.take() {
                         w.wake();
                     }
                 }
             }
         }
+        if !ctrl.tx.is_empty() {
+            dirty.store(true, Ordering::Release);
+        }
 
         if ctrl.tx_closed && ctrl.tx.is_empty() && sock.may_send() {
             sock.close();
+            tx_activity = true;
         }
 
-        if sock.state() == TcpState::Closed {
+        if state == TcpState::Closed {
             ctrl.rx_eof = true;
             ctrl.tx_closed = true;
             if let Some(w) = ctrl.rx_waker.take() {
@@ -618,16 +874,29 @@ fn sync_tcp_conns(
             if let Some(w) = ctrl.tx_waker.take() {
                 w.wake();
             }
-            remove.push(handle);
+            pools.remove_buf.push(handle);
         }
     }
 
-    for h in remove {
-        if let Some((Some(flow), _)) = conns.remove(&h) {
-            active_flows.remove(&flow);
+    for i in 0..pools.remove_buf.len() {
+        let h = pools.remove_buf[i];
+        if let Some((flow_opt, _, lock)) = conns.remove(&h) {
+            if let Some(flow) = flow_opt {
+                active_flows.remove(&flow);
+            }
+            if let Ok(mut ctrl) = lock.lock()
+                && ctrl.dropped
+            {
+                let rx = std::mem::take(&mut ctrl.rx);
+                let tx = std::mem::take(&mut ctrl.tx);
+                pools.recycle_deque(rx);
+                pools.recycle_deque(tx);
+            }
         }
-        sockets.remove(h);
+        let smoltcp::socket::Socket::Tcp(sock) = sockets.remove(h);
+        pools.recycle_socket(sock);
     }
+    tx_activity
 }
 
 async fn forward_dns_doh(
@@ -636,7 +905,7 @@ async fn forward_dns_doh(
     dns_addr: SocketAddr,
     out_tx: mpsc::UnboundedSender<Vec<u8>>,
 ) {
-    match tokio::time::timeout(Duration::from_secs(10), crate::dns::handle_dns_query(&query)).await {
+    match pingora_timeout::timeout(Duration::from_secs(10), crate::dns::handle_dns_query(&query)).await {
         Ok(Ok(response)) if !response.is_empty() => {
             crate::log_line(format!("[DNS] ok {}B -> {client_addr}", response.len()));
             if let Some(pkt) = build_udp_packet(&response, dns_addr, client_addr) {
@@ -646,6 +915,65 @@ async fn forward_dns_doh(
         Ok(Ok(_)) => crate::log_line("[DNS] empty response"),
         Ok(Err(e)) => crate::log_line(format!("[DNS] failed: {e}")),
         Err(_) => crate::log_line("[DNS] timeout (10s)"),
+    }
+    recycle_pkt_buf(query);
+}
+
+fn build_icmp_port_unreachable(orig_pkt: &[u8]) -> Option<Vec<u8>> {
+    let csum = ChecksumCapabilities::default();
+    match orig_pkt.first()? >> 4 {
+        4 => {
+            let ip = Ipv4Packet::new_checked(orig_pkt).ok()?;
+            let orig_repr = Ipv4Repr::parse(&ip, &csum).ok()?;
+            let payload_prefix = &ip.payload()[..ip.payload().len().min(8)];
+            let icmp_repr = Icmpv4Repr::DstUnreachable {
+                reason: Icmpv4DstUnreachable::PortUnreachable,
+                header: orig_repr,
+                data: payload_prefix,
+            };
+            let reply_ip = Ipv4Repr {
+                src_addr: orig_repr.dst_addr,
+                dst_addr: orig_repr.src_addr,
+                next_header: IpProtocol::Icmp,
+                payload_len: icmp_repr.buffer_len(),
+                hop_limit: 64,
+            };
+            let mut buf = alloc_pkt_zeroed(reply_ip.buffer_len() + reply_ip.payload_len);
+            let mut ip_pkt = Ipv4Packet::new_unchecked(&mut buf);
+            reply_ip.emit(&mut ip_pkt, &csum);
+            let mut icmp_pkt = Icmpv4Packet::new_unchecked(ip_pkt.payload_mut());
+            icmp_repr.emit(&mut icmp_pkt, &csum);
+            Some(buf)
+        }
+        6 => {
+            let ip = Ipv6Packet::new_checked(orig_pkt).ok()?;
+            let orig_repr = Ipv6Repr::parse(&ip).ok()?;
+            let payload_prefix = &ip.payload()[..ip.payload().len().min(64)];
+            let icmp_repr = Icmpv6Repr::DstUnreachable {
+                reason: Icmpv6DstUnreachable::PortUnreachable,
+                header: orig_repr,
+                data: payload_prefix,
+            };
+            let reply_ip = Ipv6Repr {
+                src_addr: orig_repr.dst_addr,
+                dst_addr: orig_repr.src_addr,
+                next_header: IpProtocol::Icmpv6,
+                payload_len: icmp_repr.buffer_len(),
+                hop_limit: 64,
+            };
+            let mut buf = alloc_pkt_zeroed(reply_ip.buffer_len() + reply_ip.payload_len);
+            let mut ip_pkt = Ipv6Packet::new_unchecked(&mut buf);
+            reply_ip.emit(&mut ip_pkt);
+            let mut icmp_pkt = Icmpv6Packet::new_unchecked(ip_pkt.payload_mut());
+            icmp_repr.emit(
+                &reply_ip.src_addr,
+                &reply_ip.dst_addr,
+                &mut icmp_pkt,
+                &csum,
+            );
+            Some(buf)
+        }
+        _ => None,
     }
 }
 
@@ -666,7 +994,7 @@ fn build_udp_packet(payload: &[u8], src: SocketAddr, dst: SocketAddr) -> Option<
                 payload_len: udp_repr.header_len() + payload.len(),
                 hop_limit: 64,
             };
-            let mut buf = vec![0u8; ip_repr.buffer_len() + ip_repr.payload_len];
+            let mut buf = alloc_pkt_zeroed(ip_repr.buffer_len() + ip_repr.payload_len);
             let mut ip_pkt = Ipv4Packet::new_unchecked(&mut buf);
             ip_repr.emit(&mut ip_pkt, &csum);
             let mut udp_pkt = UdpPacket::new_unchecked(ip_pkt.payload_mut());
@@ -690,7 +1018,7 @@ fn build_udp_packet(payload: &[u8], src: SocketAddr, dst: SocketAddr) -> Option<
                 payload_len: udp_repr.header_len() + payload.len(),
                 hop_limit: 64,
             };
-            let mut buf = vec![0u8; ip_repr.buffer_len() + ip_repr.payload_len];
+            let mut buf = alloc_pkt_zeroed(ip_repr.buffer_len() + ip_repr.payload_len);
             let mut ip_pkt = Ipv6Packet::new_unchecked(&mut buf);
             ip_repr.emit(&mut ip_pkt);
             let mut udp_pkt = UdpPacket::new_unchecked(ip_pkt.payload_mut());
@@ -720,10 +1048,10 @@ struct TcpCtrl {
 }
 
 impl TcpCtrl {
-    fn new() -> Self {
+    fn with_deques(rx: VecDeque<u8>, tx: VecDeque<u8>) -> Self {
         Self {
-            rx: VecDeque::new(),
-            tx: VecDeque::new(),
+            rx,
+            tx,
             rx_waker: None,
             tx_waker: None,
             rx_eof: false,
@@ -736,6 +1064,7 @@ impl TcpCtrl {
 
 struct VirtualTcpStream {
     ctrl: Arc<Mutex<TcpCtrl>>,
+    dirty: Arc<AtomicBool>,
     wake: Arc<Notify>,
 }
 
@@ -748,6 +1077,7 @@ impl AsyncRead for VirtualTcpStream {
             buf.put_slice(&slice[..n]);
             ctrl.rx.drain(..n);
             drop(ctrl);
+            self.dirty.store(true, Ordering::Release);
             self.wake.notify_one();
             return Poll::Ready(Ok(()));
         }
@@ -773,11 +1103,13 @@ impl AsyncWrite for VirtualTcpStream {
         let n = buf.len().min(avail);
         ctrl.tx.extend(&buf[..n]);
         drop(ctrl);
+        self.dirty.store(true, Ordering::Release);
         self.wake.notify_one();
         Poll::Ready(Ok(n))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.dirty.store(true, Ordering::Release);
         self.wake.notify_one();
         Poll::Ready(Ok(()))
     }
@@ -786,6 +1118,7 @@ impl AsyncWrite for VirtualTcpStream {
         if let Ok(mut ctrl) = self.ctrl.lock() {
             ctrl.tx_closed = true;
         }
+        self.dirty.store(true, Ordering::Release);
         self.wake.notify_one();
         Poll::Ready(Ok(()))
     }
@@ -796,6 +1129,7 @@ impl Drop for VirtualTcpStream {
         if let Ok(mut ctrl) = self.ctrl.lock() {
             ctrl.dropped = true;
         }
+        self.dirty.store(true, Ordering::Release);
         self.wake.notify_one();
     }
 }
@@ -810,7 +1144,9 @@ struct RxTok(Vec<u8>);
 
 impl RxToken for RxTok {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
-        f(&self.0)
+        let r = f(&self.0);
+        recycle_pkt_buf(self.0);
+        r
     }
 }
 
@@ -818,7 +1154,7 @@ struct TxTok(mpsc::UnboundedSender<Vec<u8>>);
 
 impl TxToken for TxTok {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        let mut buf = vec![0u8; len];
+        let mut buf = alloc_pkt_zeroed(len);
         let r = f(&mut buf);
         let _ = self.0.send(buf);
         r
@@ -848,5 +1184,86 @@ impl Device for VirtualDevice {
         caps.checksum.icmpv4 = Checksum::Tx;
         caps.checksum.icmpv6 = Checksum::Tx;
         caps
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icmp_port_unreachable_builds_for_v4_and_v6() {
+        let udp4 = build_udp_packet(
+            b"quic-init",
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 54321),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
+        )
+        .unwrap();
+        let icmp4 = build_icmp_port_unreachable(&udp4).unwrap();
+        let ip4 = Ipv4Packet::new_checked(&icmp4).unwrap();
+        assert_eq!(ip4.next_header(), IpProtocol::Icmp);
+        let p4 = Icmpv4Packet::new_checked(ip4.payload()).unwrap();
+        assert_eq!(p4.msg_type(), smoltcp::wire::Icmpv4Message::DstUnreachable);
+
+        let udp6 = build_udp_packet(
+            b"quic-init",
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2)), 54321),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)), 443),
+        )
+        .unwrap();
+        let icmp6 = build_icmp_port_unreachable(&udp6).unwrap();
+        let ip6 = Ipv6Packet::new_checked(&icmp6).unwrap();
+        assert_eq!(ip6.next_header(), IpProtocol::Icmpv6);
+        let p6 = Icmpv6Packet::new_checked(ip6.payload()).unwrap();
+        assert_eq!(p6.msg_type(), smoltcp::wire::Icmpv6Message::DstUnreachable);
+    }
+
+    #[test]
+    fn tun_pools_reuse_socket_and_deque() {
+        let mut pools = TunPools::new();
+        let ep = IpEndpoint::new(IpAddress::v4(1, 1, 1, 1), 443);
+
+        // 1) Verify TcpSocket reuse across multiple listen/abort cycles
+        let mut sock = pools.take_socket();
+        sock.listen(ep).unwrap();
+        pools.recycle_socket(sock);
+        assert_eq!(pools.idle_sockets.len(), 1);
+        let mut reused = pools.take_socket();
+        assert_eq!(pools.idle_sockets.len(), 0);
+        reused.listen(ep).unwrap();
+        pools.recycle_socket(reused);
+
+        // 2) Verify VecDeque capacity reuse without realloc
+        let mut dq = pools.take_deque();
+        dq.extend(std::iter::repeat_n(0x42u8, 4096));
+        let cap_before = dq.capacity();
+        pools.recycle_deque(dq);
+        let dq2 = pools.take_deque();
+        assert!(dq2.is_empty());
+        assert_eq!(dq2.capacity(), cap_before);
+
+        // 3) Measure 500x fresh TcpSocket (2x512KB) vs pooled reuse
+        let t_fresh = Instant::now();
+        for _ in 0..500 {
+            let mut s = TcpSocket::new(
+                TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]),
+                TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]),
+            );
+            s.listen(ep).unwrap();
+            drop(s);
+        }
+        let fresh_ms = t_fresh.elapsed().as_secs_f64() * 1000.0;
+
+        let t_pool = Instant::now();
+        for _ in 0..500 {
+            let mut s = pools.take_socket();
+            s.listen(ep).unwrap();
+            pools.recycle_socket(s);
+        }
+        let pool_ms = t_pool.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[BENCH] 500x TUN TcpSocket (1MB each): fresh={fresh_ms:.2}ms vs pooled={pool_ms:.2}ms (speedup={:.1}x)",
+            fresh_ms / pool_ms.max(0.001)
+        );
     }
 }
